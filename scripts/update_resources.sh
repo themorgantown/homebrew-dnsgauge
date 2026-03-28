@@ -12,6 +12,8 @@ NC='\033[0m' # No Color
 
 FORMULA="Formula/dnsgauge.rb"
 
+export HOMEBREW_NO_AUTO_UPDATE=1
+
 echo -e "${GREEN}🔄 Updating Homebrew resources for $FORMULA...${NC}"
 
 # Check if brew is installed

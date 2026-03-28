@@ -12,3 +12,4 @@ temp.md
 .vscode/settings.json
 results_doh_warm.txt
 results_udp_mixed.txt
+/dist/

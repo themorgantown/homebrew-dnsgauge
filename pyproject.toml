@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dnsgauge"
-version = "1.1.0"
-description = "DNS response tester (UDP + DoH) with live status + ETA"
+version = "1.2.0"
+description = "Client-oriented DNS resolver evaluator with correctness-aware scoring"
 authors = [
     {name = "themorgantown"}
 ]
@@ -15,6 +15,11 @@ dependencies = [
 ]
 requires-python = ">=3.8"
 license = {text = "MIT"}
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
 
 [project.scripts]
 dnsgauge = "dnsgauge:main"

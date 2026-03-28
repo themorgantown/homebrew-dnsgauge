@@ -30,27 +30,27 @@ dnsgauge --help
 
 ---
 
-## 🛠️ For Maintainers: Releasing v1.0.0+
+## Releasing a Tagged Version
 
 Turning this Python tool into a "brewable" package involves two repositories and a bit of Ruby.
 
 ### Step 1: Finalize the Release
-Ensure your code is ready and the version is bumped in `pyproject.toml` and `version="dnsgauge 1.0.0"` in the .py file. 
+Ensure your code is ready and the version is bumped in `pyproject.toml`. `src/dnsgauge.py` reads the installed package version automatically, so there is no separate hardcoded CLI version to update.
 
 ```bash
 # Tag the version
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.2.0
+git push origin v1.2.0
 ```
 
 ### Step 2: Update the Formula
-Homebrew needs a stable tarball and a matching SHA256 checksum to verify the download.
+Homebrew needs a stable tarball and a matching SHA256 checksum to verify the download. Only point `Formula/dnsgauge.rb` at a tag that already exists on GitHub.
 
 1. **Calculate the SHA256:**
    You can find this in your GitHub Actions logs after pushing a tag, or do it manually:
    ```bash
-   curl -L -o v1.0.0.tar.gz https://github.com/themorgantown/homebrew-dnsgauge/archive/refs/tags/v1.0.0.tar.gz
-   shasum -a 256 v1.0.0.tar.gz
+   curl -L -o v1.2.0.tar.gz https://github.com/themorgantown/homebrew-dnsgauge/archive/refs/tags/v1.2.0.tar.gz
+   shasum -a 256 v1.2.0.tar.gz
    ```
 
 2. **Update `Formula/dnsgauge.rb`:**
@@ -60,22 +60,14 @@ Homebrew needs a stable tarball and a matching SHA256 checksum to verify the dow
 Modern Homebrew (4.0+) requires formulae to be in a tap to be audited or installed.
 
 ```bash
-# 1. Create a local testing tap
-brew tap-new local/test
-
-# 2. Copy the formula file
-cp Formula/dnsgauge.rb $(brew --repository local/test)/Formula/
-
-# 3. Test installation
-brew install local/test/dnsgauge
-
-# 4. Audit for quality
-brew audit --formula local/test/dnsgauge
+bash scripts/test_homebrew.sh
 ```
+
+That script packages the current working tree into a local tarball, injects the tarball URL and matching checksum into a temporary tap formula, installs it via `local/test`, runs `brew test`, runs `brew audit`, and executes `dnsgauge` directly.
 
 ---
 
-## 💡 Pro-Tips for Maintainers
+## Pro-Tips for Maintainers
 
 - **Naming Matters**: Your tap repository must be named `homebrew-dnsgauge`. Homebrew looks for the `homebrew-` prefix automatically.
 - **Keep it Clean**: Ensure `dnsgauge.py` is executable and includes a proper shebang (`#!/usr/bin/env python3`).

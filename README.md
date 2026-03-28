@@ -1,170 +1,234 @@
 # DNSgauge
 
-A command-line tool to benchmark DNS servers and DNS-over-HTTPS (DoH) endpoints. Tests default providers (Cloudflare, NextDNS, Quad9, Mullvad) or custom servers, measuring latency, stability, and success rates across multiple domains.
+DNSgauge is a command-line tool that helps an individual client answer a practical question:
 
-Results are displayed in a weighted performance table, helping you find the absolute best resolver for your network.
+`Which DNS resolver is best for this machine, on this network, right now?`
+
+It benchmarks your current resolver alongside curated public candidates, uses a client-representative workload, validates suspicious answers against a baseline set, and recommends the resolver that best balances correctness, reliability, and tail latency.
+
+## What Changed
+
+DNSgauge no longer presents itself as an “absolute fastest DNS benchmark.” It is now opinionated about measurement truth:
+
+- Correctness matters more than raw speed.
+- NXDOMAIN rewriting and suspicious answers are penalized heavily.
+- Cold and warm behavior are shown separately.
+- The current machine setup is inspected before recommendations are made.
+- Workloads come from browser history, system caches, a public corpus, or a user-supplied file.
+
+## Features
+
+- `recommend`, `bench`, and `inspect` subcommands
+- UDP and DoH benchmarking
+- macOS, Linux, and Windows resolver discovery
+- Current resolver inclusion by default
+- Correctness-aware scoring with baseline comparison
+- Controlled NXDOMAIN cases to catch rewrite behavior
+- Cold vs warm pass reporting
+- Table and JSON output formats
+- Manual switch guidance for macOS, Linux, and Windows
 
 ## Installation
 
-### Homebrew (Recommended)
+### Homebrew
 ```bash
 brew tap themorgantown/dnsgauge
 brew install dnsgauge
 ```
 
-### Linux (pipx, Recommended)
+### pipx
+macOS / Linux:
 ```bash
-# 1. Install pipx (one-time)
 python3 -m pip install --user pipx
 python3 -m pipx ensurepath
-
-# 2. Install from source
-git clone https://github.com/themorgantown/homebrew-dnsgauge.git
-cd homebrew-dnsgauge
 pipx install .
 ```
 
-### Linux (venv)
+Windows PowerShell:
+```powershell
+py -m pip install --user pipx
+py -m pipx ensurepath
+pipx install .
+```
+
+### uv
 ```bash
-# 1. Create a virtual environment
+uv tool install .
+```
+
+### Source Install
+```bash
 python3 -m venv .venv
 source .venv/bin/activate
-
-# 2. Install from source
 pip install .
 ```
-
-### pip (Manual)
-```bash
-pip install .
-```
-
-## Features
-
-- **Dual protocol support**: UDP (port 53) and DNS-over-HTTPS (DoH).
-- **Modern Defaults**: Includes Cloudflare, Google, NextDNS, Quad9, Mullvad, AdGuard, OpenDNS, and LibreDNS.
-- **Smart Metrics**: Calculates weighted scores based on success, tail latency (p95), and stability (jitter).
-- **Pro Features**:
-  - **HTTP/2 & Keep-Alive**: Reuses connections for DoH to simulate real browser behavior.
-  - **UDP Truncation**: Correctly handles and measures TCP fallback for large responses.
-  - **Warm Mode**: Run multiple passes and ignore the first one to test cached performance.
-  - **Comprehensive Mode**: Drill down into NXDOMAIN, SERVFAIL, and transport-layer details.
-
-## Why DNSgauge
-
-Many DNS benchmark tools focus on a single protocol, rely on basic averages, or provide limited visibility into failure modes. DNSgauge is built to give a more realistic, decision-ready view of resolver performance:
-
-- **UDP + DoH, side by side**: Compare classic DNS with modern DoH under the same workload.
-- **Tail-aware scoring**: We weight success rate, p95 latency, and jitter so “fast but flaky” resolvers don’t look good.
-- **Warm mode**: Optional multi-pass runs to observe cached vs. cold behavior.
-- **Comprehensive diagnostics**: Breakdowns for NXDOMAIN, SERVFAIL, HTTP errors, parsing errors, truncation, and TCP fallback.
-- **Practical defaults**: Curated providers and sensible query types so you can run it immediately.
-
-## Comparison to Other Tools
-| Feature       |                           DNSgauge                            |      Namebench      |      DNSPerf      | DNS Benchmark (GRC) |
-| :------------ | :-----------------------------------------------------------: | :----------------: | :---------------: | :-----------------: |
-| Protocols     |                           UDP + DoH                           |     UDP + TCP      |  UDP/TCP/DoH/DoT  | UDP + DoH/DoT (v2)  |
-| Metrics       |                Success, p50/p95, Jitter, Score                | Latency, Hijacking | QPS, Latency, RRT | Latency, Reliability |
-| Scoring       |                    Weighted score (0-100)                     |        None        |       None        |        None         |
-| Multi-pass    |                        Yes (Warm Mode)                        |         No         |        No         |         No          |
-| Failure modes | NXDOMAIN, SERVFAIL, HTTP errors, parsing errors, truncation, | NXDOMAIN Hijacking | Timeouts, RCODEs  | Reliability, DNSSEC |
-
-### Feature Comparison Map
-```mermaid
-mindmap
-  root((DNS Benchmarking Tools))
-    DNSgauge
-      Protocols: UDP + DoH
-      Success, p50/p95, Jitter, Score
-      Weighted Scoring
-      Warm Mode (Multi-pass)
-      Detailed Failure Modes
-    Namebench
-      Protocols: UDP + TCP
-      Latency, Hijacking
-      Legacy / Python 2
-    DNSPerf
-      Protocols: UDP/TCP/DoH/DoT
-      QPS, Latency, RRT
-      High Throughput
-    DNS Benchmark (GRC)
-      Protocols: UDP + DoH/DoT (v2)
-      Latency, Reliability
-      Windows focus
-```
-
 
 ## Usage
 
+### Default Recommendation
 ```bash
-# Basic run (10 domains, default providers)
 dnsgauge
-
-# Use Warm Mode (3 passes, ignore pass 1)
-dnsgauge --passes 3 --mode warm
-
-# Comprehensive Drilldown
-dnsgauge --comprehensive
-
-# Specific Query Types
-dnsgauge --qtypes A,AAAA,HTTPS
-
-# Custom Servers
-dnsgauge --udp 8.8.8.8 --doh https://dns.nextdns.io
 ```
 
-### CLI Arguments
+### Inspect Current Setup Only
+```bash
+dnsgauge inspect
+```
 
-| Argument | Description |
+### Raw Benchmark Data
+```bash
+dnsgauge bench --format json
+```
+
+### Use a Custom Workload File
+```bash
+dnsgauge recommend --workload file --domains-file ./domains.txt
+```
+
+### Force IPv6-Only Testing Where Available
+```bash
+dnsgauge recommend --family ipv6
+```
+
+### Browser-History-Based Workload
+```bash
+dnsgauge recommend --workload browser
+```
+
+## Commands
+
+### `dnsgauge recommend`
+Recommendation-oriented output. Prints:
+
+- current setup
+- ranked resolver table
+- best recommendation
+- confidence level
+- caveats
+- OS-specific switch guidance
+
+### `dnsgauge bench`
+Benchmark-oriented output. Same measurements, but optimized for comparison and JSON export.
+
+### `dnsgauge inspect`
+Shows detected interfaces, system resolvers, resolver family, and notes like split-DNS or local stub detection when available.
+
+## Important Flags
+
+| Flag | Meaning |
 | :--- | :--- |
-| `-h, --help` | Show help message and exit |
-| `--version` | Show program's version number and exit |
-| `-dohnly` | Run only DNS-over-HTTPS (DoH) tests |
-| `--no-keepalive` | Disable HTTP Keep-Alive (use new connection per query) |
-| `--comprehensive` | Print comprehensive drilldown table instead of summary table |
-| `--mode {mixed,warm}` | Aggregation mode (default: `mixed`) |
-| `--passes N` | Number of passes over the same queries (default: 1) |
-| `--qtypes CSV` | Comma-separated QTYPEs to test (default: `A,AAAA,HTTPS`) |
-| `--edns-payload N` | EDNS0 UDP payload size (default: 1232) |
-| `--udp IP` | Add a custom UDP DNS server IP (repeatable) |
-| `--doh URL` | Add a custom DoH server URL (repeatable) |
-| `--domains N` | Number of random domains to test (default: 10) |
-| `--timeout S` | Timeout per query in seconds (default: 2.5) |
-| `--seed N` | Random seed for domain selection |
+| `--workload {auto,browser,system,public,file}` | Choose where test domains come from |
+| `--domains-file PATH` | Use an exact domain list |
+| `--family {auto,ipv4,ipv6,both}` | Filter by address family where possible |
+| `--bootstrap-mode {measure,separate,skip}` | Control how DoH hostname bootstrap resolution is handled |
+| `--correctness-baseline VALUE` | Add a baseline resolver id or provider name |
+| `--include-current` / `--no-current` | Include or skip current system resolvers |
+| `--format {table,json}` | Human or machine-readable output |
+| `--passes N` | Number of passes; pass 1 is cold, later passes are warm |
+| `--pace-ms N` | Delay between queries to reduce load bias |
 
-## Metrics Reference
+## How DNSgauge Decides
 
-### Summary Table
-- **Score**: Weighted quality metric (0-100). Higher is better.
-- **Success**: % of queries with a valid DNS response.
-- **p50 / p95**: Median and 95th percentile latency (ms).
-- **Jitter**: Latency standard deviation (consistency).
-- **Notes**: Extra info like HTTP version or connection reuse %.
+### 1. Workload Selection
+Default workload mode is `auto`.
 
-### Comprehensive Table (`--comprehensive`)
-- **N**: Total queries sent per server.
-- **Avg**: Average latency (ms).
-- **NX / SF**: % of NXDOMAIN and SERVFAIL responses.
-- **HTTPerr**: % HTTP protocol errors (DoH).
-- **ParseErr**: % DNS wire-format parsing errors.
-- **Trunc / TCPfb**: % UDP truncation and subsequent TCP fallback.
-- **RespKB_p95**: 95th percentile response size in Kilobytes.
-- **Reuse~**: Estimated percentage of TCP/H2 connection reuse.
+Priority:
+1. Browser history, if recent domains can be read locally
+2. Public fallback corpus
+3. Controlled NXDOMAIN test cases added automatically
+
+You can override this with `--workload system`, `--workload public`, or `--domains-file`.
+
+### 2. Correctness Validation
+DNSgauge does not treat “a response arrived” as enough.
+
+It compares each resolver against a correctness baseline and looks for:
+
+- NXDOMAIN rewriting
+- unexpected `SERVFAIL`
+- empty answers where the baseline has data
+- `HTTPS` / `SVCB` answer mismatches
+
+### 3. Scoring
+Resolvers are ranked with correctness first:
+
+- answer correctness
+- transport success / reachability
+- semantic success
+- p95 and p99 latency
+- p50 latency and jitter
+
+A fast resolver that rewrites answers should not beat a slightly slower resolver that behaves correctly.
+
+## Output Notes
+
+### Current Setup
+Printed before results to avoid benchmarking without context. This section attempts to detect:
+
+- active interface
+- configured resolvers
+- resolver family
+- local stubs and caches
+- split-DNS hints
+
+### Cold vs Warm
+- `Cold`: pass 1
+- `Warm`: passes 2+
+
+If you only run one pass, warm metrics are intentionally blank.
+
+### Recommendation Confidence
+Confidence is based on:
+
+- correctness level
+- score margin over the runner-up
+- sample quality
+
+## Privacy
+
+Browser-history workload mode is local-only:
+
+- DNSgauge reads local browser history databases directly when asked
+- no browsing history is uploaded anywhere
+- no telemetry is sent
+- if history cannot be read, DNSgauge falls back to the public corpus
+
+## Cross-Platform Notes
+
+### macOS
+- Resolver discovery uses `scutil --dns`
+- Manual switch guidance targets System Settings DNS configuration
+
+### Linux
+- Resolver discovery prefers `resolvectl status`
+- Falls back to `/etc/resolv.conf`
+- Switch guidance is generic because Linux network stacks vary by distro and desktop
+
+### Windows
+- Resolver discovery uses PowerShell `Get-DnsClientServerAddress`
+- Cache-based workloads use `Get-DnsClientCache` when available
 
 ## Development
 
-### Core Structure
-- **src/dnsgauge.py**: Main engine containing CLI parsing, metrics math, and query logic.
-- **Formula/dnsgauge.rb**: The Homebrew formula definition.
-- **scripts/test_homebrew.sh**: Automated local testing script for formula changes.
-
-### Adding Providers
-Edit `src/dnsgauge.py` and modify `DEFAULT_SERVERS`:
-```python
-DEFAULT_SERVERS: List[ServerTarget] = [
-    ServerTarget("MyProvider", "UDP", "192.0.2.1"),
-]
+### Tests
+```bash
+python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
+### Basic Smoke Runs
+```bash
+python3 -m src.dnsgauge inspect
+python3 -m src.dnsgauge recommend --domains 2 --passes 1
+python3 -m src.dnsgauge bench --format json --domains 1 --passes 1
+```
+
+## Limitations
+
+- DoH bootstrap timing is measured separately, but transport stacks can still behave differently in real applications.
+- Answer correctness uses conservative heuristics to avoid false positives, especially for CDN-heavy `A` and `AAAA` records.
+- System-wide custom DoH configuration is still OS-specific; DNSgauge only prints manual guidance.
+- DoT is not implemented yet.
+
 ## License
-MIT License. See `pyproject.toml` for details.
+
+MIT License.

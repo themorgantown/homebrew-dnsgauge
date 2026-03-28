@@ -69,6 +69,7 @@ class Dnsgauge < Formula
   end
 
   test do
-    system bin/"dnsgauge", "--help"
+    output = shell_output("#{bin}/dnsgauge inspect --format json")
+    assert_match "\"schema_version\": 1", output
   end
 end
