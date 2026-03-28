@@ -39,8 +39,8 @@ Ensure your code is ready and the version is bumped in `pyproject.toml`. `src/dn
 
 ```bash
 # Tag the version
-git tag v1.2.0
-git push origin v1.2.0
+git tag v1.2.1
+git push origin v1.2.1
 ```
 
 ### Step 2: Update the Formula
@@ -49,8 +49,8 @@ Homebrew needs a stable tarball and a matching SHA256 checksum to verify the dow
 1. **Calculate the SHA256:**
    You can find this in your GitHub Actions logs after pushing a tag, or do it manually:
    ```bash
-   curl -L -o v1.2.0.tar.gz https://github.com/themorgantown/homebrew-dnsgauge/archive/refs/tags/v1.2.0.tar.gz
-   shasum -a 256 v1.2.0.tar.gz
+   curl -L -o v1.2.1.tar.gz https://github.com/themorgantown/homebrew-dnsgauge/archive/refs/tags/v1.2.1.tar.gz
+   shasum -a 256 v1.2.1.tar.gz
    ```
 
 2. **Update `Formula/dnsgauge.rb`:**
