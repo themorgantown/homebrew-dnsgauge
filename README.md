@@ -32,8 +32,7 @@ DNSgauge no longer presents itself as an “absolute fastest DNS benchmark.” I
 
 ### Homebrew
 ```bash
-brew tap themorgantown/dnsgauge
-brew install dnsgauge
+brew install themorgantown/dnsgauge/dnsgauge
 ```
 
 ### pipx

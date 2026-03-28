@@ -13,7 +13,7 @@ A Homebrew **tap** is simply a GitHub repository that contains custom Homebrew f
 
 ## 📦 For Users: Installation
 
-To install **DNSgauge** via our tap:
+To install **DNSgauge**:
 
 ```bash
 # 1. Add the tap
@@ -63,7 +63,28 @@ Modern Homebrew (4.0+) requires formulae to be in a tap to be audited or install
 bash scripts/test_homebrew.sh
 ```
 
-That script packages the current working tree into a local tarball, injects the tarball URL and matching checksum into a temporary tap formula, installs it via `local/test`, runs `brew test`, runs `brew audit`, and executes `dnsgauge` directly.
+That script packages the current working tree into a local tarball, injects the tarball URL and matching checksum into a temporary tap formula, installs it via `local/test/dnsgauge`, runs `brew test`, runs `brew audit`, and executes `dnsgauge` directly.
+
+### Cleaning Up the Local Test Tap
+
+The local Homebrew test flow uses a temporary tap named `local/test`. If that tap is still installed, Homebrew may report:
+
+`Formulae found in multiple taps`
+
+To remove the temporary test tap and avoid conflicts:
+
+```bash
+brew uninstall --force local/test/dnsgauge 2>/dev/null || true
+brew untap local/test
+```
+
+If you intentionally keep both taps installed, use the fully qualified formula name:
+
+```bash
+brew install themorgantown/dnsgauge/dnsgauge
+```
+
+Rerunning the local Homebrew test script may recreate `local/test`, which is expected.
 
 ---
 
