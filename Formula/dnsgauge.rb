@@ -3,8 +3,8 @@ class Dnsgauge < Formula
 
   desc "DNS response testing tool (UDP + DoH) with live status and ETA"
   homepage "https://github.com/themorgantown/homebrew-dnsgauge"
-  url "https://github.com/themorgantown/homebrew-dnsgauge/archive/refs/tags/v1.1.0.tar.gz"
-  sha256 "35f011e47654133e048f41fc64f81e0dc553023a3fabe0fff21a9a5e6b09c744"
+  url "https://github.com/themorgantown/homebrew-dnsgauge/archive/refs/tags/v1.2.1.tar.gz"
+  sha256 "723c5cca3e0c748feb9d139a30e499ef4e10a4d09e44fe8b943cdf5b67b8f33f"
   license "MIT"
 
   depends_on "python@3.11"

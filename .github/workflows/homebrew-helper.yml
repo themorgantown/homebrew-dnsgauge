@@ -1,15 +1,20 @@
-name: Calculate Release SHA256
+name: Sync Homebrew Formula
 
 on:
   release:
     types: [published]
 
+permissions:
+  contents: write
+
 jobs:
-  get-sha256:
+  sync-formula:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
+        with:
+          ref: main
 
       - name: Download Source Tarball
         run: |
@@ -23,12 +28,43 @@ jobs:
         run: |
           HASH=$(sha256sum source.tar.gz | cut -d ' ' -f 1)
           echo "SHA256=$HASH" >> $GITHUB_OUTPUT
-          echo "::notice title=Release SHA256::SHA256 Hash for $VERSION: $HASH"
-          echo "----------------------------------------"
-          echo "SHA256 Hash for Homebrew Formula:"
-          echo "$HASH"
-          echo "----------------------------------------"
+          echo "::notice title=Release SHA256::SHA256 Hash for ${GITHUB_REF_NAME:-${{ github.event.release.tag_name }}}: $HASH"
 
-      - name: Print Instructions
+      - name: Update formula
         run: |
-          echo "Copy the SHA256 hash above and update Formula/dnsgauge.rb"
+          VERSION=${{ github.event.release.tag_name }}
+          HASH=${{ steps.sha.outputs.SHA256 }}
+          python - <<'PY'
+          from pathlib import Path
+          import re
+
+          version = "${{ github.event.release.tag_name }}"
+          sha = "${{ steps.sha.outputs.SHA256 }}"
+          path = Path("Formula/dnsgauge.rb")
+          text = path.read_text()
+          text = re.sub(
+              r'url "https://github\.com/themorgantown/homebrew-dnsgauge/archive/refs/tags/v[^"]+\.tar\.gz"',
+              f'url "https://github.com/themorgantown/homebrew-dnsgauge/archive/refs/tags/{version}.tar.gz"',
+              text,
+              count=1,
+          )
+          text = re.sub(
+              r'sha256 "[0-9a-f]{64}"',
+              f'sha256 "{sha}"',
+              text,
+              count=1,
+          )
+          path.write_text(text)
+          PY
+
+      - name: Commit formula update
+        run: |
+          if git diff --quiet -- Formula/dnsgauge.rb; then
+            echo "Formula already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/dnsgauge.rb
+          git commit -m "chore: update Homebrew formula for ${{ github.event.release.tag_name }}"
+          git push origin HEAD:main
