@@ -1,8 +1,17 @@
 name: Sync Homebrew Formula
 
 on:
-  release:
-    types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v1.2.1)
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -10,7 +19,16 @@ permissions:
 jobs:
   sync-formula:
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag }}
     steps:
+      - name: Validate tag
+        run: |
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+(\.[0-9]+)*$'; then
+            echo "Invalid tag: $TAG" >&2
+            exit 1
+          fi
+
       - name: Checkout code
         uses: actions/checkout@v6
         with:
@@ -18,28 +36,28 @@ jobs:
 
       - name: Download Source Tarball
         run: |
-          VERSION=${{ github.event.release.tag_name }}
-          URL="https://github.com/${{ github.repository }}/archive/refs/tags/${VERSION}.tar.gz"
+          URL="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${TAG}.tar.gz"
           echo "Downloading $URL..."
-          wget -O source.tar.gz "$URL"
+          curl -fsSL -o source.tar.gz "$URL"
 
       - name: Calculate SHA256
         id: sha
         run: |
           HASH=$(sha256sum source.tar.gz | cut -d ' ' -f 1)
-          echo "SHA256=$HASH" >> $GITHUB_OUTPUT
-          echo "::notice title=Release SHA256::SHA256 Hash for ${GITHUB_REF_NAME:-${{ github.event.release.tag_name }}}: $HASH"
+          echo "SHA256=$HASH" >> "$GITHUB_OUTPUT"
+          echo "::notice title=Release SHA256::SHA256 Hash for ${TAG}: $HASH"
 
       - name: Update formula
+        env:
+          SHA: ${{ steps.sha.outputs.SHA256 }}
         run: |
-          VERSION=${{ github.event.release.tag_name }}
-          HASH=${{ steps.sha.outputs.SHA256 }}
           python - <<'PY'
           from pathlib import Path
+          import os
           import re
 
-          version = "${{ github.event.release.tag_name }}"
-          sha = "${{ steps.sha.outputs.SHA256 }}"
+          version = os.environ["TAG"]
+          sha = os.environ["SHA"]
           path = Path("Formula/dnsgauge.rb")
           text = path.read_text()
           text = re.sub(
@@ -66,5 +84,6 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Formula/dnsgauge.rb
-          git commit -m "chore: update Homebrew formula for ${{ github.event.release.tag_name }}"
+          git commit -m "chore: update Homebrew formula for ${TAG}"
+          git pull --rebase origin main
           git push origin HEAD:main

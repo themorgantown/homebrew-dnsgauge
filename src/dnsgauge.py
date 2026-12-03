@@ -12,8 +12,10 @@ Default behavior is recommendation-oriented:
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import importlib.metadata
+import ipaddress
 import json
 import os
 import platform
@@ -28,13 +30,15 @@ import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any
+from collections.abc import Iterable, Sequence
 from urllib.parse import urlparse
 
 import httpx
 import dns.exception
 import dns.flags
 import dns.message
+import dns.name
 import dns.query
 import dns.rdatatype
 import dns.rcode
@@ -94,11 +98,11 @@ class ResolverProfile:
     family: str = "auto"
     is_current: bool = False
     source: str = "default"
-    bootstrap_ms: Optional[float] = None
-    bootstrap_families: Tuple[str, ...] = ()
+    bootstrap_ms: float | None = None
+    bootstrap_families: tuple[str, ...] = ()
 
 
-DEFAULT_RESOLVERS: List[ResolverProfile] = [
+DEFAULT_RESOLVERS: list[ResolverProfile] = [
     ResolverProfile("cloudflare-udp-v4", "Cloudflare", "UDP", "1.1.1.1", "ipv4"),
     ResolverProfile("cloudflare-doh", "Cloudflare", "DoH", "https://cloudflare-dns.com/dns-query"),
     ResolverProfile("google-udp-v4", "Google", "UDP", "8.8.8.8", "ipv4"),
@@ -116,7 +120,7 @@ DEFAULT_BASELINE_IDS = ("current", "cloudflare-udp-v4", "google-udp-v4")
 @dataclass
 class WorkloadEntry:
     domain: str
-    qtypes: List[Tuple[str, int]]
+    qtypes: list[tuple[str, int]]
     expectation: str  # positive or nxdomain
     source: str
 
@@ -134,12 +138,12 @@ class SystemResolver:
 class SystemState:
     os_name: str
     active_interface: str = ""
-    resolvers: List[SystemResolver] = field(default_factory=list)
-    search_domains: List[str] = field(default_factory=list)
+    resolvers: list[SystemResolver] = field(default_factory=list)
+    search_domains: list[str] = field(default_factory=list)
     local_stub: bool = False
     split_dns: bool = False
     vpn_detected: bool = False
-    notes: List[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -153,7 +157,7 @@ class Measurement:
     pass_index: int
     pass_label: str
     expectation: str
-    latency_ms: Optional[float]
+    latency_ms: float | None
     transport_ok: bool
     semantic_kind: str  # ok, nxdomain, servfail, timeout, http_err, parse_err, other
     resp_bytes: int
@@ -164,7 +168,7 @@ class Measurement:
     http_version: str = ""
     correctness: str = "unchecked"
     baseline_kind: str = ""
-    bootstrap_ms: Optional[float] = None
+    bootstrap_ms: float | None = None
 
 
 @dataclass
@@ -175,10 +179,10 @@ class AggregateMetrics:
     correctness_pct: float
     suspicious_pct: float
     timeout_pct: float
-    p50_ms: Optional[float]
-    p95_ms: Optional[float]
-    p99_ms: Optional[float]
-    jitter_ms: Optional[float]
+    p50_ms: float | None
+    p95_ms: float | None
+    p99_ms: float | None
+    jitter_ms: float | None
     nx_rewrite_pct: float
     empty_answer_pct: float
     servfail_pct: float
@@ -195,20 +199,20 @@ class ResolverResult:
     cold: AggregateMetrics
     warm: AggregateMetrics
     score: float
-    reasons: List[str]
-    caveats: List[str]
+    reasons: list[str]
+    caveats: list[str]
 
 
 @dataclass
 class Recommendation:
-    winner: Optional[ResolverResult]
+    winner: ResolverResult | None
     confidence: str
-    reasons: List[str]
-    caveats: List[str]
+    reasons: list[str]
+    caveats: list[str]
     switch_target_os: str
 
 
-def percentile(sorted_vals: List[float], p: float) -> Optional[float]:
+def percentile(sorted_vals: list[float], p: float) -> float | None:
     if not sorted_vals:
         return None
     if p <= 0:
@@ -225,15 +229,15 @@ def percentile(sorted_vals: List[float], p: float) -> Optional[float]:
     return d0 + d1
 
 
-def fmt_ms(value: Optional[float]) -> str:
+def fmt_ms(value: float | None) -> str:
     return "—" if value is None else f"{value:.0f}"
 
 
-def fmt_pct(value: Optional[float]) -> str:
+def fmt_pct(value: float | None) -> str:
     return "—" if value is None else f"{value:.0f}%"
 
 
-def make_table(headers: List[str], rows: List[List[str]]) -> str:
+def make_table(headers: list[str], rows: list[list[str]]) -> str:
     widths = [len(h) for h in headers]
     for row in rows:
         for idx, cell in enumerate(row):
@@ -261,24 +265,50 @@ def run_command(command: Sequence[str], timeout: float = 3.0) -> str:
     return cp.stdout.strip()
 
 
+def _scutil_blocks(text: str) -> list[tuple[str, list[str]]]:
+    """Resolver blocks of one scutil section that list at least one nameserver."""
+    found = []
+    for block in re.split(r"\n(?=resolver #\d+)", text):
+        nameservers = re.findall(r"nameserver\[[0-9]+\]\s*:\s*(\S+)", block)
+        if "resolver #" in block and nameservers:
+            found.append((block, nameservers))
+    return found
+
+
+def _scutil_interface(block: str) -> str:
+    match = re.search(r"if_index\s*:\s*\d+\s+\(([^)]+)\)", block)
+    return match.group(1) if match else ""
+
+
 def parse_scutil_dns(output: str) -> SystemState:
     state = SystemState(os_name="macos")
     if not output:
         return state
-    resolver_blocks = re.split(r"\n(?=resolver #\d+)", output)
-    for block in resolver_blocks:
-        nameservers = re.findall(r"nameserver\[[0-9]+\]\s*:\s*(\S+)", block)
-        interface_match = re.search(r"if_index\s*:\s*\d+\s+\(([^)]+)\)", block)
-        search_match = re.findall(r"search domain\[[0-9]+\]\s*:\s*(\S+)", block)
-        if "flags    : Request" not in block and "reach    : Reachable" not in block:
-            continue
-        interface = interface_match.group(1) if interface_match else ""
-        if interface and not state.active_interface:
-            state.active_interface = interface
-        for search in search_match:
+    main_text, _, scoped_text = output.partition("DNS configuration (for scoped queries)")
+    scoped = _scutil_blocks(scoped_text)
+    # General blocks only: domain-specific, supplemental and mdns blocks are not the default resolver.
+    general = [
+        (block, nameservers)
+        for block, nameservers in _scutil_blocks(main_text)
+        if not re.search(r"^\s*domain\s*:", block, re.MULTILINE) and "Supplemental" not in block and "mdns" not in block
+    ]
+    interface_by_nameserver: dict[str, str] = {}
+    for block, nameservers in scoped:
+        for nameserver in nameservers:
+            interface_by_nameserver.setdefault(nameserver, _scutil_interface(block))
+    fallback_interface = _scutil_interface(scoped[0][0]) if scoped else ""
+    seen: set[str] = set()
+    for block, nameservers in general or scoped:
+        for search in re.findall(r"search domain\[[0-9]+\]\s*:\s*(\S+)", block):
             if search not in state.search_domains:
                 state.search_domains.append(search)
         for nameserver in nameservers:
+            if nameserver in seen:
+                continue
+            seen.add(nameserver)
+            interface = interface_by_nameserver.get(nameserver) or fallback_interface
+            if interface and not state.active_interface:
+                state.active_interface = interface
             family = "ipv6" if ":" in nameserver else "ipv4"
             state.resolvers.append(SystemResolver(nameserver, family, interface, "scutil"))
             if nameserver.startswith("127.") or nameserver == "::1":
@@ -286,32 +316,57 @@ def parse_scutil_dns(output: str) -> SystemState:
     return state
 
 
+def _ip_token(token: str) -> str | None:
+    """Strip '#sni' and '%scope' suffixes; None when the token is not an IP address."""
+    token = token.split("#", 1)[0].split("%", 1)[0]
+    try:
+        ipaddress.ip_address(token)
+    except ValueError:
+        return None
+    return token
+
+
 def parse_resolvectl_status(output: str) -> SystemState:
     state = SystemState(os_name="linux")
     if not output:
         return state
     current_interface = ""
-    for line in output.splitlines():
-        line = line.rstrip()
-        link_match = re.match(r"Link\s+\d+\s+\(([^)]+)\)", line.strip())
-        if link_match:
-            current_interface = link_match.group(1)
-            if not state.active_interface:
-                state.active_interface = current_interface
-            continue
-        if "Current DNS Server:" in line:
-            nameserver = line.split(":", 1)[1].strip()
+    in_servers = False  # previous line was 'DNS Servers:', so indented bare lines continue it
+
+    def add_servers(value: str) -> None:
+        for token in value.split():
+            nameserver = _ip_token(token)
+            if nameserver is None:
+                continue
+            if any(r.nameserver == nameserver and r.interface == current_interface for r in state.resolvers):
+                continue
             family = "ipv6" if ":" in nameserver else "ipv4"
             state.resolvers.append(SystemResolver(nameserver, family, current_interface, "resolvectl"))
             if nameserver.startswith("127.") or nameserver == "::1":
                 state.local_stub = True
-        elif "DNS Servers:" in line:
-            servers = re.findall(r"([0-9a-fA-F:.]+)", line.split(":", 1)[1])
-            for nameserver in servers:
-                family = "ipv6" if ":" in nameserver else "ipv4"
-                if not any(r.nameserver == nameserver and r.interface == current_interface for r in state.resolvers):
-                    state.resolvers.append(SystemResolver(nameserver, family, current_interface, "resolvectl"))
-        elif "DNS Domain:" in line or "DNS Domains:" in line:
+
+    for line in output.splitlines():
+        line = line.rstrip()
+        link_match = re.match(r"Link\s+\d+\s+\(([^)]+)\)", line.strip())
+        if link_match:
+            in_servers = False
+            current_interface = link_match.group(1)
+            if not state.active_interface:
+                state.active_interface = current_interface
+            continue
+        has_key = re.match(r"\s*[A-Za-z][A-Za-z ]*:(\s|$)", line) is not None
+        if in_servers and line[:1].isspace() and line.strip() and not has_key:
+            add_servers(line)
+            continue
+        in_servers = False
+        key = line.split(":", 1)[0].strip() if has_key else ""
+        # Exact keys: "Fallback DNS Servers" are systemd built-ins, not configured resolvers.
+        if key == "Current DNS Server":
+            add_servers(line.split(":", 1)[1])
+        elif key == "DNS Servers":
+            add_servers(line.split(":", 1)[1])
+            in_servers = True
+        elif key in {"DNS Domain", "DNS Domains"}:
             for domain in line.split(":", 1)[1].split():
                 if domain != "~." and domain not in state.search_domains:
                     state.search_domains.append(domain)
@@ -320,13 +375,13 @@ def parse_resolvectl_status(output: str) -> SystemState:
     return state
 
 
-def parse_resolv_conf(contents: str) -> List[SystemResolver]:
-    resolvers: List[SystemResolver] = []
+def parse_resolv_conf(contents: str) -> list[SystemResolver]:
+    resolvers: list[SystemResolver] = []
     for line in contents.splitlines():
-        line = line.strip()
-        if not line.startswith("nameserver "):
+        parts = line.split()
+        if len(parts) < 2 or parts[0] != "nameserver":  # also skips '#'/';' comment lines
             continue
-        nameserver = line.split(None, 1)[1].strip()
+        nameserver = parts[1]
         family = "ipv6" if ":" in nameserver else "ipv4"
         resolvers.append(SystemResolver(nameserver, family, "", "/etc/resolv.conf"))
     return resolvers
@@ -390,7 +445,7 @@ def discover_system_state() -> SystemState:
         except Exception:
             pass
 
-    notes: List[str] = []
+    notes: list[str] = []
     if state.local_stub:
         notes.append("local stub/cache detected")
     if state.split_dns:
@@ -399,7 +454,7 @@ def discover_system_state() -> SystemState:
     return state
 
 
-def qtype_from_label(label: str) -> Optional[int]:
+def qtype_from_label(label: str) -> int | None:
     label = label.upper()
     if label == "A":
         return int(dns.rdatatype.A)
@@ -417,12 +472,13 @@ def qtype_from_label(label: str) -> Optional[int]:
     return int(attr) if attr is not None else None
 
 
-def parse_qtypes(csv_value: str) -> List[Tuple[str, int]]:
-    parsed: List[Tuple[str, int]] = []
+def parse_qtypes(csv_value: str) -> list[tuple[str, int]]:
+    parsed: list[tuple[str, int]] = []
     for token in [part.strip().upper() for part in csv_value.split(",") if part.strip()]:
         qtype_value = qtype_from_label(token)
-        if qtype_value is not None:
-            parsed.append((token, qtype_value))
+        if qtype_value is None:
+            raise ValueError(f"unknown query type: {token}")
+        parsed.append((token, qtype_value))
     return parsed or [("A", int(dns.rdatatype.A))]
 
 
@@ -431,12 +487,34 @@ def normalize_domain(domain: str) -> str:
     return domain
 
 
-def extract_hostnames_from_text(text: str, limit: int = 100) -> List[str]:
-    hosts: List[str] = []
+NON_PUBLIC_SUFFIXES = ("local", "lan", "internal", "home.arpa", "localdomain", "localhost")
+
+
+def clean_hostname(domain: str, public_only: bool = False) -> str | None:
+    """Normalized hostname, or None when unusable. public_only also drops local/internal suffixes."""
+    domain = normalize_domain(domain)
+    if "." not in domain:
+        return None
+    try:
+        ipaddress.ip_address(domain)
+        return None
+    except ValueError:
+        pass
+    try:
+        dns.name.from_text(domain)
+    except dns.exception.DNSException:
+        return None
+    if public_only and any(domain == s or domain.endswith("." + s) for s in NON_PUBLIC_SUFFIXES):
+        return None
+    return domain
+
+
+def extract_hostnames_from_text(text: str, limit: int = 100) -> list[str]:
+    hosts: list[str] = []
     seen = set()
     for match in re.finditer(r"https?://([^/\s:]+)", text):
-        host = normalize_domain(match.group(1))
-        if "." not in host or host in seen:
+        host = clean_hostname(match.group(1), public_only=True)
+        if host is None or host in seen:
             continue
         seen.add(host)
         hosts.append(host)
@@ -445,10 +523,10 @@ def extract_hostnames_from_text(text: str, limit: int = 100) -> List[str]:
     return hosts
 
 
-def browser_history_candidates() -> List[Tuple[str, str, str]]:
+def browser_history_candidates() -> list[tuple[str, str, str]]:
     home = Path.home()
     system = platform.system().lower()
-    candidates: List[Tuple[str, str, str]] = []
+    candidates: list[tuple[str, str, str]] = []
     if system == "darwin":
         candidates.extend(
             [
@@ -479,11 +557,11 @@ def browser_history_candidates() -> List[Tuple[str, str, str]]:
     return candidates
 
 
-def read_sqlite_hosts(path: str, browser_kind: str, limit: int = 100) -> List[str]:
+def read_sqlite_hosts(path: str, browser_kind: str, limit: int = 100) -> list[str]:
     source = Path(path)
     if not source.exists():
         return []
-    hosts: List[str] = []
+    hosts: list[str] = []
     tmpdir = tempfile.mkdtemp(prefix="dnsgauge-")
     copied = Path(tmpdir) / source.name
     try:
@@ -511,8 +589,8 @@ def read_sqlite_hosts(path: str, browser_kind: str, limit: int = 100) -> List[st
         conn.close()
         seen = set()
         for url in rows:
-            host = normalize_domain(urlparse(url).hostname or "")
-            if not host or "." not in host or host in seen:
+            host = clean_hostname(urlparse(url).hostname or "", public_only=True)
+            if host is None or host in seen:
                 continue
             seen.add(host)
             hosts.append(host)
@@ -525,8 +603,8 @@ def read_sqlite_hosts(path: str, browser_kind: str, limit: int = 100) -> List[st
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def load_browser_domains(limit: int = 30) -> List[str]:
-    hosts: List[str] = []
+def load_browser_domains(limit: int = 30) -> list[str]:
+    hosts: list[str] = []
     seen = set()
     for _, path, browser_kind in browser_history_candidates():
         for host in read_sqlite_hosts(path, browser_kind, limit=limit):
@@ -538,7 +616,7 @@ def load_browser_domains(limit: int = 30) -> List[str]:
     return hosts
 
 
-def load_system_cache_domains(limit: int = 30) -> List[str]:
+def load_system_cache_domains(limit: int = 30) -> list[str]:
     system = platform.system().lower()
     if system == "darwin":
         text = run_command(["dscacheutil", "-cachedump", "-entries", "Host"], timeout=5.0)
@@ -556,8 +634,8 @@ def load_system_cache_domains(limit: int = 30) -> List[str]:
         hosts = []
         seen = set()
         for line in text.splitlines():
-            host = normalize_domain(line)
-            if "." not in host or host in seen:
+            host = clean_hostname(line, public_only=True)
+            if host is None or host in seen:
                 continue
             seen.add(host)
             hosts.append(host)
@@ -568,12 +646,13 @@ def load_system_cache_domains(limit: int = 30) -> List[str]:
     return extract_hostnames_from_text(text.replace(" cache ", " http://"), limit=limit)
 
 
-def load_domains_file(path: str, limit: int) -> List[str]:
-    domains: List[str] = []
+def load_domains_file(path: str, limit: int) -> list[str]:
+    domains: list[str] = []
     seen = set()
     for line in Path(path).read_text().splitlines():
-        domain = normalize_domain(line)
-        if "." not in domain or domain in seen:
+        tokens = line.split("#", 1)[0].split()
+        domain = clean_hostname(tokens[0]) if tokens else None
+        if domain is None or domain in seen:
             continue
         seen.add(domain)
         domains.append(domain)
@@ -584,11 +663,11 @@ def load_domains_file(path: str, limit: int) -> List[str]:
 
 def build_workload(
     workload_mode: str,
-    domains_file: Optional[str],
-    qtypes: List[Tuple[str, int]],
+    domains_file: str | None,
+    qtypes: list[tuple[str, int]],
     limit: int,
-    seed: Optional[int],
-) -> Tuple[List[WorkloadEntry], Dict[str, Any]]:
+    seed: int | None,
+) -> tuple[list[WorkloadEntry], dict[str, Any]]:
     rng = random.Random(seed)
     source = workload_mode
     if workload_mode == "auto":
@@ -622,12 +701,12 @@ def build_workload(
         domains = PUBLIC_POSITIVE_DOMAINS[:]
         source = "public-fallback"
 
-    domains = [normalize_domain(d) for d in domains if "." in normalize_domain(d)]
+    domains = [d for d in (clean_hostname(d) for d in domains) if d]
     domains = list(dict.fromkeys(domains))
     rng.shuffle(domains)
     positive_domains = domains[: max(3, min(limit, len(domains)))]
 
-    entries: List[WorkloadEntry] = [
+    entries: list[WorkloadEntry] = [
         WorkloadEntry(domain=domain, qtypes=qtypes, expectation="positive", source=source)
         for domain in positive_domains
     ]
@@ -637,7 +716,7 @@ def build_workload(
         nxdomain_qtypes = [qtypes[0]]
     nxdomain_count = min(3, max(1, len(positive_domains) // 4))
     for idx in range(nxdomain_count):
-        token = hashlib.sha1(f"{seed}-{idx}-{source}".encode("utf-8")).hexdigest()[:10]
+        token = hashlib.sha1(f"{seed}-{idx}-{source}".encode()).hexdigest()[:10]
         entries.append(
             WorkloadEntry(
                 domain=f"dnsgauge-{token}.invalid",
@@ -663,11 +742,11 @@ def family_from_endpoint(endpoint: str) -> str:
 def build_resolvers(
     system_state: SystemState,
     include_current: bool,
-    custom_udp: List[str],
-    custom_doh: List[str],
+    custom_udp: list[str],
+    custom_doh: list[str],
     family_mode: str,
-) -> List[ResolverProfile]:
-    resolvers: List[ResolverProfile] = []
+) -> list[ResolverProfile]:
+    resolvers: list[ResolverProfile] = []
     seen = set()
 
     def include_family(profile_family: str) -> bool:
@@ -728,7 +807,7 @@ def build_resolvers(
     return resolvers
 
 
-def measure_doh_bootstrap(profile: ResolverProfile, family_mode: str) -> Tuple[Optional[float], Tuple[str, ...]]:
+def measure_doh_bootstrap(profile: ResolverProfile, family_mode: str) -> tuple[float | None, tuple[str, ...]]:
     if profile.protocol != "DoH":
         return None, ()
     host = urlparse(profile.endpoint).hostname
@@ -736,7 +815,7 @@ def measure_doh_bootstrap(profile: ResolverProfile, family_mode: str) -> Tuple[O
         return None, ()
     resolver = dns.resolver.Resolver()
     start = time.perf_counter()
-    families: List[str] = []
+    families: list[str] = []
     try:
         if family_mode in {"auto", "both", "ipv4"}:
             answers = resolver.resolve(host, "A")
@@ -753,11 +832,11 @@ def measure_doh_bootstrap(profile: ResolverProfile, family_mode: str) -> Tuple[O
 
 
 def apply_bootstrap_measurements(
-    resolvers: List[ResolverProfile],
+    resolvers: list[ResolverProfile],
     bootstrap_mode: str,
     family_mode: str,
-) -> List[ResolverProfile]:
-    updated: List[ResolverProfile] = []
+) -> list[ResolverProfile]:
+    updated: list[ResolverProfile] = []
     for profile in resolvers:
         bootstrap_ms, families = (None, ())
         if profile.protocol == "DoH" and bootstrap_mode != "skip":
@@ -782,7 +861,7 @@ def apply_bootstrap_measurements(
             )
         )
     if family_mode in {"ipv4", "ipv6"}:
-        filtered: List[ResolverProfile] = []
+        filtered: list[ResolverProfile] = []
         for profile in updated:
             if profile.protocol == "UDP" and profile.family != family_mode:
                 continue
@@ -799,8 +878,8 @@ def make_dns_query(domain: str, qtype_int: int, edns_payload: int) -> dns.messag
     return message
 
 
-def fingerprint_response(message: dns.message.Message) -> Tuple[str, int]:
-    records: List[str] = []
+def fingerprint_response(message: dns.message.Message) -> tuple[str, int]:
+    records: list[str] = []
     count = 0
     for rrset in message.answer:
         for item in rrset:
@@ -821,6 +900,22 @@ def semantic_kind_from_response(message: dns.message.Message) -> str:
     return "other"
 
 
+def _measurement(profile: ResolverProfile, entry: WorkloadEntry, qtype_label: str, pass_index: int, **fields: Any) -> Measurement:
+    return Measurement(
+        resolver_id=profile.resolver_id,
+        provider=profile.provider,
+        protocol=profile.protocol,
+        endpoint=profile.endpoint,
+        domain=entry.domain,
+        qtype=qtype_label,
+        pass_index=pass_index,
+        pass_label="cold" if pass_index == 1 else "warm",
+        expectation=entry.expectation,
+        bootstrap_ms=profile.bootstrap_ms,
+        **fields,
+    )
+
+
 def udp_query(
     profile: ResolverProfile,
     entry: WorkloadEntry,
@@ -831,29 +926,19 @@ def udp_query(
     pass_index: int,
 ) -> Measurement:
     query = make_dns_query(entry.domain, qtype_int, edns_payload)
+    make = functools.partial(_measurement, profile, entry, qtype_label, pass_index)
     start = time.perf_counter()
     try:
         response = dns.query.udp(query, profile.endpoint, timeout=timeout)
         end = time.perf_counter()
         trunc = bool(response.flags & dns.flags.TC)
         if trunc:
-            tcp_start = time.perf_counter()
             try:
                 response = dns.query.tcp(query, profile.endpoint, timeout=timeout)
-                end = time.perf_counter()
                 tcp_end = time.perf_counter()
                 fingerprint, answer_count = fingerprint_response(response)
-                return Measurement(
-                    resolver_id=profile.resolver_id,
-                    provider=profile.provider,
-                    protocol=profile.protocol,
-                    endpoint=profile.endpoint,
-                    domain=entry.domain,
-                    qtype=qtype_label,
-                    pass_index=pass_index,
-                    pass_label="cold" if pass_index == 1 else "warm",
-                    expectation=entry.expectation,
-                    latency_ms=(tcp_end - tcp_start) * 1000.0,
+                return make(
+                    latency_ms=(tcp_end - start) * 1000.0,  # includes the UDP leg
                     transport_ok=True,
                     semantic_kind=semantic_kind_from_response(response),
                     resp_bytes=len(response.to_wire()),
@@ -861,80 +946,29 @@ def udp_query(
                     answer_fingerprint=fingerprint,
                     trunc=True,
                     tcp_fallback=True,
-                    bootstrap_ms=profile.bootstrap_ms,
                 )
             except Exception:
-                return Measurement(
-                    resolver_id=profile.resolver_id,
-                    provider=profile.provider,
-                    protocol=profile.protocol,
-                    endpoint=profile.endpoint,
-                    domain=entry.domain,
-                    qtype=qtype_label,
-                    pass_index=pass_index,
-                    pass_label="cold" if pass_index == 1 else "warm",
-                    expectation=entry.expectation,
-                    latency_ms=(end - start) * 1000.0,
+                return make(
+                    latency_ms=(time.perf_counter() - start) * 1000.0,
                     transport_ok=False,
                     semantic_kind="other",
                     resp_bytes=len(response.to_wire()),
                     trunc=True,
                     tcp_fallback=True,
-                    bootstrap_ms=profile.bootstrap_ms,
                 )
         fingerprint, answer_count = fingerprint_response(response)
-        return Measurement(
-            resolver_id=profile.resolver_id,
-            provider=profile.provider,
-            protocol=profile.protocol,
-            endpoint=profile.endpoint,
-            domain=entry.domain,
-            qtype=qtype_label,
-            pass_index=pass_index,
-            pass_label="cold" if pass_index == 1 else "warm",
-            expectation=entry.expectation,
+        return make(
             latency_ms=(end - start) * 1000.0,
             transport_ok=True,
             semantic_kind=semantic_kind_from_response(response),
             resp_bytes=len(response.to_wire()),
             answer_count=answer_count,
             answer_fingerprint=fingerprint,
-            bootstrap_ms=profile.bootstrap_ms,
         )
     except dns.exception.Timeout:
-        return Measurement(
-            resolver_id=profile.resolver_id,
-            provider=profile.provider,
-            protocol=profile.protocol,
-            endpoint=profile.endpoint,
-            domain=entry.domain,
-            qtype=qtype_label,
-            pass_index=pass_index,
-            pass_label="cold" if pass_index == 1 else "warm",
-            expectation=entry.expectation,
-            latency_ms=None,
-            transport_ok=False,
-            semantic_kind="timeout",
-            resp_bytes=0,
-            bootstrap_ms=profile.bootstrap_ms,
-        )
+        return make(latency_ms=None, transport_ok=False, semantic_kind="timeout", resp_bytes=0)
     except Exception:
-        return Measurement(
-            resolver_id=profile.resolver_id,
-            provider=profile.provider,
-            protocol=profile.protocol,
-            endpoint=profile.endpoint,
-            domain=entry.domain,
-            qtype=qtype_label,
-            pass_index=pass_index,
-            pass_label="cold" if pass_index == 1 else "warm",
-            expectation=entry.expectation,
-            latency_ms=None,
-            transport_ok=False,
-            semantic_kind="other",
-            resp_bytes=0,
-            bootstrap_ms=profile.bootstrap_ms,
-        )
+        return make(latency_ms=None, transport_ok=False, semantic_kind="other", resp_bytes=0)
 
 
 def doh_query(
@@ -944,10 +978,11 @@ def doh_query(
     qtype_int: int,
     timeout: float,
     edns_payload: int,
-    client: Optional[httpx.Client],
+    client: httpx.Client | None,
     pass_index: int,
 ) -> Measurement:
     query = make_dns_query(entry.domain, qtype_int, edns_payload)
+    make = functools.partial(_measurement, profile, entry, qtype_label, pass_index)
     headers = {
         "Content-Type": "application/dns-message",
         "Accept": "application/dns-message",
@@ -958,35 +993,16 @@ def doh_query(
         end = time.perf_counter()
         http_version = getattr(response, "http_version", "") or ""
         if response.status_code != 200:
-            return Measurement(
-                resolver_id=profile.resolver_id,
-                provider=profile.provider,
-                protocol=profile.protocol,
-                endpoint=profile.endpoint,
-                domain=entry.domain,
-                qtype=qtype_label,
-                pass_index=pass_index,
-                pass_label="cold" if pass_index == 1 else "warm",
-                expectation=entry.expectation,
+            return make(
                 latency_ms=(end - start) * 1000.0,
                 transport_ok=False,
                 semantic_kind="http_err",
                 resp_bytes=len(response.content or b""),
                 http_version=http_version,
-                bootstrap_ms=profile.bootstrap_ms,
             )
         dns_response = dns.message.from_wire(response.content)
         fingerprint, answer_count = fingerprint_response(dns_response)
-        return Measurement(
-            resolver_id=profile.resolver_id,
-            provider=profile.provider,
-            protocol=profile.protocol,
-            endpoint=profile.endpoint,
-            domain=entry.domain,
-            qtype=qtype_label,
-            pass_index=pass_index,
-            pass_label="cold" if pass_index == 1 else "warm",
-            expectation=entry.expectation,
+        return make(
             latency_ms=(end - start) * 1000.0,
             transport_ok=True,
             semantic_kind=semantic_kind_from_response(dns_response),
@@ -994,59 +1010,13 @@ def doh_query(
             answer_count=answer_count,
             answer_fingerprint=fingerprint,
             http_version=http_version,
-            bootstrap_ms=profile.bootstrap_ms,
         )
     except httpx.TimeoutException:
-        return Measurement(
-            resolver_id=profile.resolver_id,
-            provider=profile.provider,
-            protocol=profile.protocol,
-            endpoint=profile.endpoint,
-            domain=entry.domain,
-            qtype=qtype_label,
-            pass_index=pass_index,
-            pass_label="cold" if pass_index == 1 else "warm",
-            expectation=entry.expectation,
-            latency_ms=None,
-            transport_ok=False,
-            semantic_kind="timeout",
-            resp_bytes=0,
-            bootstrap_ms=profile.bootstrap_ms,
-        )
+        return make(latency_ms=None, transport_ok=False, semantic_kind="timeout", resp_bytes=0)
     except dns.exception.DNSException:
-        return Measurement(
-            resolver_id=profile.resolver_id,
-            provider=profile.provider,
-            protocol=profile.protocol,
-            endpoint=profile.endpoint,
-            domain=entry.domain,
-            qtype=qtype_label,
-            pass_index=pass_index,
-            pass_label="cold" if pass_index == 1 else "warm",
-            expectation=entry.expectation,
-            latency_ms=None,
-            transport_ok=False,
-            semantic_kind="parse_err",
-            resp_bytes=0,
-            bootstrap_ms=profile.bootstrap_ms,
-        )
+        return make(latency_ms=None, transport_ok=False, semantic_kind="parse_err", resp_bytes=0)
     except Exception:
-        return Measurement(
-            resolver_id=profile.resolver_id,
-            provider=profile.provider,
-            protocol=profile.protocol,
-            endpoint=profile.endpoint,
-            domain=entry.domain,
-            qtype=qtype_label,
-            pass_index=pass_index,
-            pass_label="cold" if pass_index == 1 else "warm",
-            expectation=entry.expectation,
-            latency_ms=None,
-            transport_ok=False,
-            semantic_kind="other",
-            resp_bytes=0,
-            bootstrap_ms=profile.bootstrap_ms,
-        )
+        return make(latency_ms=None, transport_ok=False, semantic_kind="other", resp_bytes=0)
 
 
 def progress_line(done: int, total: int, avg_ms: float, eta_s: float) -> str:
@@ -1055,25 +1025,25 @@ def progress_line(done: int, total: int, avg_ms: float, eta_s: float) -> str:
 
 
 def print_status(line: str) -> None:
-    sys.stdout.write("\r" + line + " " * 8)
-    sys.stdout.flush()
+    sys.stderr.write("\r" + line + " " * 8)
+    sys.stderr.flush()
 
 
 def run_measurements(
-    resolvers: List[ResolverProfile],
-    workload: List[WorkloadEntry],
+    resolvers: list[ResolverProfile],
+    workload: list[WorkloadEntry],
     passes: int,
     timeout: float,
     edns_payload: int,
     pace_ms: int,
-    seed: Optional[int],
+    seed: int | None,
     bootstrap_mode: str,
     show_progress: bool,
-) -> List[Measurement]:
+) -> list[Measurement]:
     rng = random.Random(seed)
-    all_tasks: List[Tuple[int, ResolverProfile, WorkloadEntry, Tuple[str, int]]] = []
+    all_tasks: list[tuple[int, ResolverProfile, WorkloadEntry, tuple[str, int]]] = []
     for pass_index in range(1, max(1, passes) + 1):
-        pass_tasks: List[Tuple[int, ResolverProfile, WorkloadEntry, Tuple[str, int]]] = []
+        pass_tasks: list[tuple[int, ResolverProfile, WorkloadEntry, tuple[str, int]]] = []
         for entry in workload:
             for qtype in entry.qtypes:
                 shuffled_resolvers = resolvers[:]
@@ -1085,8 +1055,8 @@ def run_measurements(
 
     total = len(all_tasks)
     done = 0
-    ema_ms: Optional[float] = None
-    measurements: List[Measurement] = []
+    ema_ms: float | None = None
+    measurements: list[Measurement] = []
     bootstrap_included: set[str] = set()
     doh_client = httpx.Client(http2=True, verify=True)
     try:
@@ -1109,7 +1079,7 @@ def run_measurements(
             sample_ms = measurement.latency_ms if measurement.latency_ms is not None else timeout * 1000.0
             ema_ms = sample_ms if ema_ms is None else (0.2 * sample_ms) + (0.8 * ema_ms)
             remaining = total - done
-            eta_s = (ema_ms / 1000.0) * remaining if ema_ms is not None else 0.0
+            eta_s = ((ema_ms + pace_ms) / 1000.0) * remaining
             if show_progress:
                 print_status(progress_line(done, total, ema_ms or 0.0, eta_s))
             if pace_ms > 0:
@@ -1117,17 +1087,17 @@ def run_measurements(
     finally:
         doh_client.close()
     if show_progress and total:
-        sys.stdout.write("\n")
+        sys.stderr.write("\n")
     return measurements
 
 
 def choose_baseline_ids(
-    requested: List[str],
-    resolvers: List[ResolverProfile],
-) -> List[str]:
+    requested: list[str],
+    resolvers: list[ResolverProfile],
+) -> list[str]:
     available_ids = {resolver.resolver_id for resolver in resolvers}
     available_provider_keys = {resolver.provider.lower(): resolver.resolver_id for resolver in resolvers}
-    baseline_ids: List[str] = []
+    baseline_ids: list[str] = []
     for token in (requested or list(DEFAULT_BASELINE_IDS)):
         lower = token.lower()
         if lower == "current":
@@ -1146,10 +1116,10 @@ def choose_baseline_ids(
 
 
 def apply_correctness_validation(
-    measurements: List[Measurement],
-    baseline_ids: List[str],
+    measurements: list[Measurement],
+    baseline_ids: list[str],
 ) -> None:
-    grouped: Dict[Tuple[int, str, str], List[Measurement]] = {}
+    grouped: dict[tuple[int, str, str], list[Measurement]] = {}
     for measurement in measurements:
         key = (measurement.pass_index, measurement.domain, measurement.qtype)
         grouped.setdefault(key, []).append(measurement)
@@ -1160,7 +1130,7 @@ def apply_correctness_validation(
         baseline_fingerprints = {m.answer_fingerprint for m in baselines if m.answer_fingerprint}
         positive_baseline_answers = max((m.answer_count for m in baselines), default=0)
         if baselines:
-            counts: Dict[str, int] = {}
+            counts: dict[str, int] = {}
             for item in baselines:
                 counts[item.semantic_kind] = counts.get(item.semantic_kind, 0) + 1
             baseline_kind = max(counts.items(), key=lambda pair: pair[1])[0]
@@ -1202,7 +1172,7 @@ def apply_correctness_validation(
                 measurement.correctness = "unchecked"
 
 
-def aggregate_metrics(measurements: List[Measurement]) -> AggregateMetrics:
+def aggregate_metrics(measurements: list[Measurement]) -> AggregateMetrics:
     n = len(measurements)
     if n == 0:
         return AggregateMetrics(0, 0.0, 0.0, 0.0, 0.0, 0.0, None, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -1272,13 +1242,13 @@ def compute_score(metrics: AggregateMetrics) -> float:
     )
 
 
-def summarize_resolver(profile: ResolverProfile, measurements: List[Measurement]) -> ResolverResult:
+def summarize_resolver(profile: ResolverProfile, measurements: list[Measurement]) -> ResolverResult:
     overall = aggregate_metrics(measurements)
     cold = aggregate_metrics([m for m in measurements if m.pass_index == 1])
     warm = aggregate_metrics([m for m in measurements if m.pass_index > 1])
     score = compute_score(overall)
-    reasons: List[str] = []
-    caveats: List[str] = []
+    reasons: list[str] = []
+    caveats: list[str] = []
     if overall.correctness_pct >= 99.0:
         reasons.append("very high correctness")
     elif overall.correctness_pct >= 95.0:
@@ -1298,8 +1268,8 @@ def summarize_resolver(profile: ResolverProfile, measurements: List[Measurement]
     return ResolverResult(profile, overall, cold, warm, score, reasons[:3], caveats[:3])
 
 
-def build_results(resolvers: List[ResolverProfile], measurements: List[Measurement]) -> List[ResolverResult]:
-    by_resolver: Dict[str, List[Measurement]] = {}
+def build_results(resolvers: list[ResolverProfile], measurements: list[Measurement]) -> list[ResolverResult]:
+    by_resolver: dict[str, list[Measurement]] = {}
     resolver_by_id = {resolver.resolver_id: resolver for resolver in resolvers}
     for measurement in measurements:
         by_resolver.setdefault(measurement.resolver_id, []).append(measurement)
@@ -1308,7 +1278,7 @@ def build_results(resolvers: List[ResolverProfile], measurements: List[Measureme
     return results
 
 
-def recommend_resolver(results: List[ResolverResult], target_os: str) -> Recommendation:
+def recommend_resolver(results: list[ResolverResult], target_os: str) -> Recommendation:
     if not results:
         return Recommendation(None, "low", [], ["no resolver results"], target_os)
     winner = results[0]
@@ -1335,7 +1305,7 @@ def recommend_resolver(results: List[ResolverResult], target_os: str) -> Recomme
     return Recommendation(winner, confidence, reasons[:4], caveats[:4], target_os)
 
 
-def detect_target_os(override: Optional[str]) -> str:
+def detect_target_os(override: str | None) -> str:
     if override:
         return override
     system = platform.system().lower()
@@ -1346,7 +1316,7 @@ def detect_target_os(override: Optional[str]) -> str:
     return "linux"
 
 
-def manual_switch_steps(profile: ResolverProfile, target_os: str) -> List[str]:
+def manual_switch_steps(profile: ResolverProfile, target_os: str) -> list[str]:
     if profile.protocol == "UDP":
         if target_os == "macos":
             return [
@@ -1373,7 +1343,7 @@ def manual_switch_steps(profile: ResolverProfile, target_os: str) -> List[str]:
 
 
 def render_current_setup(state: SystemState) -> str:
-    rows: List[List[str]] = []
+    rows: list[list[str]] = []
     for resolver in state.resolvers:
         rows.append([
             resolver.interface or "—",
@@ -1395,14 +1365,17 @@ def render_current_setup(state: SystemState) -> str:
     )
 
 
-def results_table(results: List[ResolverResult]) -> str:
-    rows: List[List[str]] = []
+def results_table(results: list[ResolverResult]) -> str:
+    rows: list[list[str]] = []
     for index, result in enumerate(results, start=1):
+        name = result.profile.provider + (" (current)" if result.profile.is_current else "")
+        if result.profile.source in {"system", "custom"}:
+            name += f" {result.profile.endpoint}"
         rows.append(
             [
                 str(index),
                 f"{result.score:.1f}",
-                result.profile.provider + (" (current)" if result.profile.is_current else ""),
+                name,
                 result.profile.protocol,
                 result.profile.family,
                 fmt_pct(result.overall.correctness_pct),
@@ -1420,8 +1393,8 @@ def results_table(results: List[ResolverResult]) -> str:
     )
 
 
-def bench_rows(results: List[ResolverResult]) -> List[Dict[str, Any]]:
-    output: List[Dict[str, Any]] = []
+def bench_rows(results: list[ResolverResult]) -> list[dict[str, Any]]:
+    output: list[dict[str, Any]] = []
     for result in results:
         output.append(
             {
@@ -1437,11 +1410,53 @@ def bench_rows(results: List[ResolverResult]) -> List[Dict[str, Any]]:
     return output
 
 
-def raw_measurement_rows(measurements: List[Measurement]) -> List[Dict[str, Any]]:
+def raw_measurement_rows(measurements: list[Measurement]) -> list[dict[str, Any]]:
     return [asdict(measurement) for measurement in measurements]
 
 
-def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+def _number_arg(kind: type, valid: Any, expected: str) -> Any:
+    def convert(value: str) -> Any:
+        try:
+            number = kind(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"invalid value {value!r}: expected {expected}") from None
+        if not valid(number):
+            raise argparse.ArgumentTypeError(f"invalid value {value!r}: expected {expected}")
+        return number
+
+    return convert
+
+
+positive_int = _number_arg(int, lambda n: n > 0, "a positive integer")
+positive_float = _number_arg(float, lambda n: n > 0, "a positive number")
+non_negative_int = _number_arg(int, lambda n: n >= 0, "a non-negative integer")
+edns_payload_arg = _number_arg(int, lambda n: 512 <= n <= 65535, "an integer from 512 to 65535")
+
+
+def ip_arg(value: str) -> str:
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid IP address: {value!r}") from None
+    return value
+
+
+def https_url_arg(value: str) -> str:
+    parsed = urlparse(value)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise argparse.ArgumentTypeError(f"invalid DoH URL {value!r}: expected https://host/path")
+    return value
+
+
+def qtypes_arg(value: str) -> str:
+    try:
+        parse_qtypes(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+    return value
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     commands = {"bench", "recommend", "inspect"}
     argv_list = list(argv if argv is not None else sys.argv[1:])
     if not argv_list or argv_list[0] not in commands:
@@ -1455,20 +1470,20 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     subparsers = parser.add_subparsers(dest="command", required=False)
 
     def add_common_flags(subparser: argparse.ArgumentParser) -> None:
-        subparser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="Per-query timeout in seconds.")
-        subparser.add_argument("--passes", type=int, default=DEFAULT_PASSES, help="Number of passes to run. Pass 1 is cold, later passes are warm.")
-        subparser.add_argument("--qtypes", type=str, default=DEFAULT_QTYPES, help="Comma-separated QTYPEs to test.")
-        subparser.add_argument("--edns-payload", type=int, default=DEFAULT_EDNS_PAYLOAD, help="EDNS0 UDP payload size.")
-        subparser.add_argument("--udp", action="append", default=[], help="Add a custom UDP resolver IP. Repeatable.")
-        subparser.add_argument("--doh", action="append", default=[], help="Add a custom DoH resolver URL. Repeatable.")
-        subparser.add_argument("--domains", type=int, default=DEFAULT_DOMAINS_COUNT, help="Approximate number of positive domains to include.")
+        subparser.add_argument("--timeout", type=positive_float, default=DEFAULT_TIMEOUT, help="Per-query timeout in seconds.")
+        subparser.add_argument("--passes", type=positive_int, default=DEFAULT_PASSES, help="Number of passes to run. Pass 1 is cold, later passes are warm.")
+        subparser.add_argument("--qtypes", type=qtypes_arg, default=DEFAULT_QTYPES, help="Comma-separated QTYPEs to test.")
+        subparser.add_argument("--edns-payload", type=edns_payload_arg, default=DEFAULT_EDNS_PAYLOAD, help="EDNS0 UDP payload size.")
+        subparser.add_argument("--udp", type=ip_arg, action="append", default=[], help="Add a custom UDP resolver IP. Repeatable.")
+        subparser.add_argument("--doh", type=https_url_arg, action="append", default=[], help="Add a custom DoH resolver URL. Repeatable.")
+        subparser.add_argument("--domains", type=positive_int, default=DEFAULT_DOMAINS_COUNT, help="Approximate number of positive domains to include.")
         subparser.add_argument("--seed", type=int, default=None, help="Random seed.")
         subparser.add_argument("--workload", choices=["auto", "browser", "system", "public", "file"], default="auto", help="Workload source.")
         subparser.add_argument("--domains-file", type=str, default=None, help="Read exact workload domains from a file.")
         subparser.add_argument("--family", choices=["auto", "ipv4", "ipv6", "both"], default="auto", help="Filter families when possible.")
         subparser.add_argument("--bootstrap-mode", choices=["measure", "separate", "skip"], default="separate", help="DoH bootstrap handling.")
         subparser.add_argument("--correctness-baseline", action="append", default=[], help="Resolver id or provider name to use as correctness baseline. Repeatable.")
-        subparser.add_argument("--pace-ms", type=int, default=DEFAULT_PACE_MS, help="Delay between queries to avoid overloading resolvers.")
+        subparser.add_argument("--pace-ms", type=non_negative_int, default=DEFAULT_PACE_MS, help="Delay between queries to avoid overloading resolvers.")
         subparser.add_argument("--format", choices=["table", "json"], default="table", help="Output format.")
         subparser.add_argument("--include-current", dest="include_current", action="store_true", default=True, help="Include current system resolver(s).")
         subparser.add_argument("--no-current", dest="include_current", action="store_false", help="Do not include current system resolver(s).")
@@ -1483,13 +1498,22 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     inspect = subparsers.add_parser("inspect", help="Inspect the current network and DNS setup.")
     inspect.add_argument("--format", choices=["table", "json"], default="table", help="Output format.")
 
-    return parser.parse_args(argv_list)
+    args = parser.parse_args(argv_list)
+    if getattr(args, "workload", None) == "file" and not args.domains_file:
+        parser.error("--workload file requires --domains-file")
+    return args
 
 
 def run_bench_or_recommend(args: argparse.Namespace) -> int:
     system_state = discover_system_state()
     qtypes = parse_qtypes(args.qtypes)
     workload, workload_meta = build_workload(args.workload, args.domains_file, qtypes, args.domains, args.seed)
+    if workload_meta["selected_source"] == "browser":
+        print(
+            f"Note: using {workload_meta['positive_domains']} hostnames from local browser history; "
+            "each is sent to every tested resolver. Use --workload public to avoid this.",
+            file=sys.stderr,
+        )
     resolvers = build_resolvers(system_state, args.include_current, args.udp, args.doh, args.family)
     resolvers = apply_bootstrap_measurements(resolvers, args.bootstrap_mode, args.family)
     if not resolvers:
@@ -1505,7 +1529,7 @@ def run_bench_or_recommend(args: argparse.Namespace) -> int:
         pace_ms=max(0, args.pace_ms),
         seed=args.seed,
         bootstrap_mode=args.bootstrap_mode,
-        show_progress=args.format == "table",
+        show_progress=args.format == "table" and sys.stderr.isatty(),
     )
     baseline_ids = choose_baseline_ids(args.correctness_baseline, resolvers)
     apply_correctness_validation(measurements, baseline_ids)
@@ -1572,11 +1596,18 @@ def run_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.command == "inspect":
-        return run_inspect(args)
-    return run_bench_or_recommend(args)
+    try:
+        if args.command == "inspect":
+            return run_inspect(args)
+        return run_bench_or_recommend(args)
+    except KeyboardInterrupt:
+        sys.stderr.write("\nInterrupted.\n")
+        return 130
+    except (OSError, UnicodeDecodeError) as exc:  # e.g. unreadable --domains-file
+        print(f"dnsgauge: error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

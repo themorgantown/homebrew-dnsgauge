@@ -30,6 +30,8 @@ DNSgauge no longer presents itself as an “absolute fastest DNS benchmark.” I
 
 ## Installation
 
+Requires Python 3.10+ (Homebrew handles this for you).
+
 ### Homebrew
 ```bash
 brew install themorgantown/dnsgauge/dnsgauge
@@ -83,6 +85,7 @@ dnsgauge bench --format json
 ```bash
 dnsgauge recommend --workload file --domains-file ./domains.txt
 ```
+One domain per line; `#` starts a comment.
 
 ### Force IPv6-Only Testing Where Available
 ```bash
@@ -185,10 +188,11 @@ Confidence is based on:
 
 ## Privacy
 
-Browser-history workload mode is local-only:
+Browser-history workload mode reads history locally:
 
-- DNSgauge reads local browser history databases directly when asked
-- no browsing history is uploaded anywhere
+- the default `auto` workload reads recent browser-history hostnames when it can
+- each hostname is sent to every tested resolver, and a notice is printed when this happens; use `--workload public` to avoid it
+- DNSgauge does not upload browsing history anywhere else
 - no telemetry is sent
 - if history cannot be read, DNSgauge falls back to the public corpus
 
