@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
   workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,7 +21,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.10", "3.12", "3.14"]
-    runs-on: ${{ matrix.os }}
+    # macOS jobs from trusted events (push to main, release tags via workflow_call,
+    # manual dispatch) run on the self-hosted Mac. Pull requests stay on GitHub-hosted
+    # runners: this repo is public, so PR code must never run on the self-hosted machine.
+    runs-on: ${{ matrix.os == 'macos-latest' && contains(fromJSON('["push", "workflow_dispatch"]'), github.event_name) && fromJSON('["self-hosted", "macOS", "ARM64", "dnsgauge"]') || matrix.os }}
 
     steps:
       - name: Checkout
