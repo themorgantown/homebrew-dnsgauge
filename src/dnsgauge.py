@@ -112,6 +112,9 @@ DEFAULT_RESOLVERS: list[ResolverProfile] = [
     ResolverProfile("adguard-udp-v4", "AdGuard", "UDP", "94.140.14.14", "ipv4"),
     ResolverProfile("adguard-doh", "AdGuard", "DoH", "https://dns.adguard-dns.com/dns-query"),
     ResolverProfile("opendns-udp-v4", "OpenDNS", "UDP", "208.67.222.222", "ipv4"),
+    # Anonymous NextDNS (no profile ID, so no filtering); add yours with --doh https://dns.nextdns.io/<id>.
+    ResolverProfile("nextdns-udp-v4", "NextDNS", "UDP", "45.90.28.0", "ipv4"),
+    ResolverProfile("nextdns-doh", "NextDNS", "DoH", "https://dns.nextdns.io/dns-query"),
 ]
 
 DEFAULT_BASELINE_IDS = ("current", "cloudflare-udp-v4", "google-udp-v4")
