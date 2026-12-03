@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -13,7 +13,8 @@ dependencies = [
     "dnspython>=2.5.0",
     "httpx[http2]>=0.27.0",
 ]
-requires-python = ">=3.8"
+requires-python = ">=3.10"
+readme = "README.md"
 license = {text = "MIT"}
 
 [project.optional-dependencies]
@@ -27,3 +28,7 @@ dnsgauge = "dnsgauge:main"
 [tool.setuptools]
 package-dir = {"" = "src"}
 py-modules = ["dnsgauge"]
+
+[project.urls]
+Homepage = "https://github.com/themorgantown/homebrew-dnsgauge"
+Issues = "https://github.com/themorgantown/homebrew-dnsgauge/issues"

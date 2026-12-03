@@ -11,35 +11,7 @@ permissions:
 jobs:
   validate:
     name: Validate Release Tag
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.8", "3.11", "3.13"]
-    runs-on: ${{ matrix.os }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Setup Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Install package
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install .
-
-      - name: Run unit tests
-        run: python -m unittest discover -s tests -p "test_*.py"
-
-      - name: Smoke inspect
-        run: python -m src.dnsgauge inspect --format json
-
-      - name: Smoke mocked bench import
-        run: python -c "import sys; sys.path.insert(0, 'src'); import dnsgauge; print('ok')"
+    uses: ./.github/workflows/ci.yml
 
   publish:
     name: Publish GitHub Release
@@ -52,3 +24,16 @@ jobs:
         with:
           generate_release_notes: true
           make_latest: true
+
+  # Releases made with GITHUB_TOKEN do not trigger `on: release` workflows,
+  # so call the formula sync directly.
+  sync-formula:
+    name: Sync Homebrew Formula
+    needs: publish
+    # Prerelease tags (v1.3.0-rc1) do not update the formula.
+    if: ${{ !contains(github.ref_name, '-') }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/homebrew-helper.yml
+    with:
+      tag: ${{ github.ref_name }}
