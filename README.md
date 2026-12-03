@@ -225,6 +225,17 @@ python3 -m src.dnsgauge recommend --domains 2 --passes 1
 python3 -m src.dnsgauge bench --format json --domains 1 --passes 1
 ```
 
+### Releasing
+1. Bump `version` in `pyproject.toml` and merge to `main`.
+2. Push a tag: `git tag v1.3.0 && git push origin v1.3.0`.
+
+The `Release` workflow runs CI, publishes the GitHub release, and updates `url` and `sha256` in `Formula/dnsgauge.rb`. Prerelease tags (`v1.3.0-rc1`) skip the formula update. To rerun only the formula update, run the "Sync Homebrew Formula" workflow by hand with the tag.
+
+### Homebrew Formula
+- `scripts/test_homebrew.sh` installs the working tree through a temporary `local/test` tap, then runs `brew test` and `brew audit`.
+- `scripts/update_resources.sh` refreshes the formula's `resource` blocks after dependency changes.
+- If Homebrew reports `Formulae found in multiple taps`, remove the test tap: `brew uninstall --force local/test/dnsgauge; brew untap local/test`.
+
 ## Limitations
 
 - DoH bootstrap timing is measured separately, but transport stacks can still behave differently in real applications.
