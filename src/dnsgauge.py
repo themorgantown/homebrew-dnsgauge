@@ -874,6 +874,8 @@ def apply_bootstrap_measurements(
                 family = families[0]
             else:
                 family = "dual"
+        if family_mode in {"ipv4", "ipv6"} and profile.protocol in {"DoT", "DoH3", "DoQ"}:
+            family = family_mode  # open_session dials only this family
         updated.append(
             ResolverProfile(
                 resolver_id=profile.resolver_id,
@@ -1051,31 +1053,31 @@ def open_session(profile: ResolverProfile, timeout: float) -> Any:
     parsed = urlparse(profile.endpoint)
     host = parsed.hostname or ""
     port = parsed.port or (443 if profile.protocol == "DoH3" else 853)
-    if profile.protocol == "DoT":
-        context = ssl.create_default_context()
-        context.set_alpn_protocols(["dot"])
-        raw = socket.create_connection((host, port), timeout=timeout)
+    family = {"ipv4": socket.AF_INET, "ipv6": socket.AF_INET6}.get(profile.family, socket.AF_UNSPEC)
+    addresses = list(dict.fromkeys(info[4][0] for info in socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)))
+    error: Exception = OSError(f"no addresses for {host}")
+    for address in addresses:
         try:
-            return context.wrap_socket(raw, server_hostname=host)
-        except BaseException:
-            raw.close()
-            raise
-    address = socket.getaddrinfo(host, port, type=socket.SOCK_DGRAM)[0][4][0]
-    manager = dns.quic.SyncQuicManager(server_name=host, h3=profile.protocol == "DoH3")
-    try:
-        return manager, manager.connect(address, port), address
-    except BaseException:
-        manager.close()
-        raise
+            if profile.protocol == "DoT":
+                context = ssl.create_default_context()
+                context.set_alpn_protocols(["dot"])
+                raw = socket.create_connection((address, port), timeout=timeout)
+                try:
+                    return context.wrap_socket(raw, server_hostname=host)
+                except BaseException:
+                    raw.close()
+                    raise
+            # SyncQuicManager has no close(); closing the connection is enough.
+            manager = dns.quic.SyncQuicManager(server_name=host, h3=profile.protocol == "DoH3")
+            return manager.connect(address, port), address
+        except (OSError, dns.exception.DNSException) as exc:
+            error = exc
+    raise error
 
 
 def close_session(session: Any) -> None:
     try:
-        if isinstance(session, tuple):
-            session[1].close()
-            session[0].close()
-        else:
-            session.close()
+        (session[0] if isinstance(session, tuple) else session).close()
     except Exception:
         pass
 
@@ -1103,11 +1105,11 @@ def session_query(
             if profile.protocol == "DoT":
                 response = dns.query.tls(query, session.getpeername()[0], timeout=timeout, sock=session)
             elif profile.protocol == "DoQ":
-                response = dns.query.quic(query, "", timeout=timeout, connection=session[1])
+                response = dns.query.quic(query, session[1], timeout=timeout, connection=session[0])
             else:
                 # bootstrap_address stops dnspython from re-resolving the hostname on every query.
                 response = dns.query.https(
-                    query, profile.endpoint, timeout=timeout, session=session[1], bootstrap_address=session[2], http_version=dns.query.HTTPVersion.H3
+                    query, profile.endpoint, timeout=timeout, session=session[0], bootstrap_address=session[1], http_version=dns.query.HTTPVersion.H3
                 )
             break
         except (dns.exception.Timeout, TimeoutError):
@@ -1115,10 +1117,12 @@ def session_query(
             return make(latency_ms=None, transport_ok=False, semantic_kind="timeout", resp_bytes=0, http_version=http_version)
         except Exception as exc:
             close_session(sessions.pop(profile.resolver_id, None))
+            # dnspython reports a non-2xx DoH3 reply as ValueError("... status code N"); the server answered, so no retry.
+            http_error = isinstance(exc, ValueError) and "status code" in str(exc)
             # A reused connection the server closed while idle gets one fresh retry, as HTTP clients do.
-            if reused and attempt == 0:
+            if reused and attempt == 0 and not http_error:
                 continue
-            kind = "parse_err" if isinstance(exc, dns.exception.FormError) else "other"
+            kind = "http_err" if http_error else "parse_err" if isinstance(exc, dns.exception.FormError) else "other"
             return make(latency_ms=None, transport_ok=False, semantic_kind=kind, resp_bytes=0, http_version=http_version)
     end = time.perf_counter()
     fingerprint, answer_count = fingerprint_response(response)
@@ -1216,7 +1220,9 @@ def choose_baseline_ids(
     resolvers: list[ResolverProfile],
 ) -> list[str]:
     available_ids = {resolver.resolver_id for resolver in resolvers}
-    available_provider_keys = {resolver.provider.lower(): resolver.resolver_id for resolver in resolvers}
+    # A provider name keeps meaning its UDP/DoH resolver (the last one wins); newer transports only fill gaps.
+    by_legacy_last = sorted(resolvers, key=lambda resolver: resolver.protocol in {"UDP", "DoH"})
+    available_provider_keys = {resolver.provider.lower(): resolver.resolver_id for resolver in by_legacy_last}
     baseline_ids: list[str] = []
     for token in (requested or list(DEFAULT_BASELINE_IDS)):
         lower = token.lower()
@@ -1461,7 +1467,8 @@ def manual_switch_steps(profile: ResolverProfile, target_os: str) -> list[str]:
     if profile.protocol in {"DoT", "DoQ"}:
         host = urlparse(profile.endpoint).hostname
         return [
-            f"Use the {profile.protocol} server `{host}` in a client that supports {profile.protocol} (for example Android Private DNS for DoT, or a local stub such as dnsproxy).",
+            f"Use the {profile.protocol} server `{host}` in a client that supports {profile.protocol}"
+            + (" (for example Android Private DNS, or a local stub such as dnsproxy)." if profile.protocol == "DoT" else " (for example a local stub such as dnsproxy)."),
             "For system-wide encrypted DNS, use your OS or management profile tooling if it supports custom DoT/DoQ servers.",
             f"If your OS cannot use {profile.protocol} system-wide, prefer the top UDP recommendation for system DNS.",
         ]
