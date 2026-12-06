@@ -22,7 +22,9 @@ import platform
 import random
 import re
 import shutil
+import socket
 import sqlite3
+import ssl
 import statistics
 import subprocess
 import sys
@@ -40,6 +42,7 @@ import dns.flags
 import dns.message
 import dns.name
 import dns.query
+import dns.quic
 import dns.rdatatype
 import dns.rcode
 import dns.resolver
@@ -64,6 +67,9 @@ DEFAULT_EDNS_PAYLOAD = 1232
 DEFAULT_DOMAINS_COUNT = 12
 DEFAULT_QTYPES = "A,AAAA,HTTPS"
 DEFAULT_PACE_MS = 40
+PROTOCOLS = ("UDP", "DoH", "DoT", "DoH3", "DoQ")
+ENCRYPTED_PROTOCOLS = ("DoH", "DoT", "DoH3", "DoQ")
+QUIC_PROTOCOLS = ("DoH3", "DoQ")  # need aioquic: pip install 'dnsgauge[quic]'
 
 PUBLIC_POSITIVE_DOMAINS = [
     "google.com",
@@ -93,7 +99,7 @@ PUBLIC_POSITIVE_DOMAINS = [
 class ResolverProfile:
     resolver_id: str
     provider: str
-    protocol: str  # UDP or DoH
+    protocol: str  # one of PROTOCOLS
     endpoint: str
     family: str = "auto"
     is_current: bool = False
@@ -115,6 +121,22 @@ DEFAULT_RESOLVERS: list[ResolverProfile] = [
     # Anonymous NextDNS (no profile ID, so no filtering); add yours with --doh https://dns.nextdns.io/<id>.
     ResolverProfile("nextdns-udp-v4", "NextDNS", "UDP", "45.90.28.0", "ipv4"),
     ResolverProfile("nextdns-doh", "NextDNS", "DoH", "https://dns.nextdns.io/dns-query"),
+    # Encrypted transports, listed only where the provider serves them (checked 2026-12).
+    # cloudflare-dns.com resolves to DoH-only front ends; DoT is served on 1.1.1.1.
+    ResolverProfile("cloudflare-dot", "Cloudflare", "DoT", "tls://one.one.one.one"),
+    ResolverProfile("google-dot", "Google", "DoT", "tls://dns.google"),
+    ResolverProfile("quad9-dot", "Quad9", "DoT", "tls://dns.quad9.net"),
+    ResolverProfile("adguard-dot", "AdGuard", "DoT", "tls://dns.adguard-dns.com"),
+    ResolverProfile("opendns-dot", "OpenDNS", "DoT", "tls://dns.opendns.com"),
+    ResolverProfile("nextdns-dot", "NextDNS", "DoT", "tls://dns.nextdns.io"),
+    ResolverProfile("cloudflare-doh3", "Cloudflare", "DoH3", "https://cloudflare-dns.com/dns-query"),
+    ResolverProfile("google-doh3", "Google", "DoH3", "https://dns.google/dns-query"),
+    ResolverProfile("quad9-doh3", "Quad9", "DoH3", "https://dns.quad9.net/dns-query"),
+    ResolverProfile("adguard-doh3", "AdGuard", "DoH3", "https://dns.adguard-dns.com/dns-query"),
+    ResolverProfile("nextdns-doh3", "NextDNS", "DoH3", "https://dns.nextdns.io/dns-query"),
+    ResolverProfile("quad9-doq", "Quad9", "DoQ", "quic://dns.quad9.net"),
+    ResolverProfile("adguard-doq", "AdGuard", "DoQ", "quic://dns.adguard-dns.com"),
+    ResolverProfile("nextdns-doq", "NextDNS", "DoQ", "quic://dns.nextdns.io"),
 ]
 
 DEFAULT_BASELINE_IDS = ("current", "cloudflare-udp-v4", "google-udp-v4")
@@ -748,6 +770,7 @@ def build_resolvers(
     custom_udp: list[str],
     custom_doh: list[str],
     family_mode: str,
+    protocols: Sequence[str] = PROTOCOLS,
 ) -> list[ResolverProfile]:
     resolvers: list[ResolverProfile] = []
     seen = set()
@@ -770,19 +793,20 @@ def build_resolvers(
                 is_current=True,
                 source="system",
             )
-            if include_family(profile.family) and profile.endpoint not in seen:
-                seen.add(profile.endpoint)
+            if include_family(profile.family) and ("UDP", profile.endpoint) not in seen:
+                seen.add(("UDP", profile.endpoint))
                 resolvers.append(profile)
 
     for profile in DEFAULT_RESOLVERS:
-        if include_family(profile.family) and profile.endpoint not in seen:
-            seen.add(profile.endpoint)
+        key = (profile.protocol, profile.endpoint)
+        if include_family(profile.family) and key not in seen:
+            seen.add(key)
             resolvers.append(profile)
 
     for idx, endpoint in enumerate(custom_udp):
         family = family_from_endpoint(endpoint)
-        if include_family(family) and endpoint not in seen:
-            seen.add(endpoint)
+        if include_family(family) and ("UDP", endpoint) not in seen:
+            seen.add(("UDP", endpoint))
             resolvers.append(
                 ResolverProfile(
                     resolver_id=f"custom-udp-{idx + 1}",
@@ -795,8 +819,8 @@ def build_resolvers(
             )
 
     for idx, endpoint in enumerate(custom_doh):
-        if endpoint not in seen:
-            seen.add(endpoint)
+        if ("DoH", endpoint) not in seen:
+            seen.add(("DoH", endpoint))
             resolvers.append(
                 ResolverProfile(
                     resolver_id=f"custom-doh-{idx + 1}",
@@ -807,11 +831,11 @@ def build_resolvers(
                     source="custom",
                 )
             )
-    return resolvers
+    return [profile for profile in resolvers if profile.protocol in protocols]
 
 
 def measure_doh_bootstrap(profile: ResolverProfile, family_mode: str) -> tuple[float | None, tuple[str, ...]]:
-    if profile.protocol != "DoH":
+    if profile.protocol not in ENCRYPTED_PROTOCOLS:
         return None, ()
     host = urlparse(profile.endpoint).hostname
     if not host:
@@ -842,7 +866,7 @@ def apply_bootstrap_measurements(
     updated: list[ResolverProfile] = []
     for profile in resolvers:
         bootstrap_ms, families = (None, ())
-        if profile.protocol == "DoH" and bootstrap_mode != "skip":
+        if profile.protocol in ENCRYPTED_PROTOCOLS and bootstrap_mode != "skip":
             bootstrap_ms, families = measure_doh_bootstrap(profile, family_mode)
         family = profile.family
         if families and profile.family == "auto":
@@ -868,7 +892,7 @@ def apply_bootstrap_measurements(
         for profile in updated:
             if profile.protocol == "UDP" and profile.family != family_mode:
                 continue
-            if profile.protocol == "DoH" and profile.bootstrap_families and family_mode not in profile.bootstrap_families:
+            if profile.protocol in ENCRYPTED_PROTOCOLS and profile.bootstrap_families and family_mode not in profile.bootstrap_families:
                 continue
             filtered.append(profile)
         return filtered
@@ -1022,6 +1046,93 @@ def doh_query(
         return make(latency_ms=None, transport_ok=False, semantic_kind="other", resp_bytes=0)
 
 
+def open_session(profile: ResolverProfile, timeout: float) -> Any:
+    """Connect to a DoT, DoH3 or DoQ server; the caller reuses it like the pooled DoH client."""
+    parsed = urlparse(profile.endpoint)
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if profile.protocol == "DoH3" else 853)
+    if profile.protocol == "DoT":
+        context = ssl.create_default_context()
+        context.set_alpn_protocols(["dot"])
+        raw = socket.create_connection((host, port), timeout=timeout)
+        try:
+            return context.wrap_socket(raw, server_hostname=host)
+        except BaseException:
+            raw.close()
+            raise
+    address = socket.getaddrinfo(host, port, type=socket.SOCK_DGRAM)[0][4][0]
+    manager = dns.quic.SyncQuicManager(server_name=host, h3=profile.protocol == "DoH3")
+    try:
+        return manager, manager.connect(address, port), address
+    except BaseException:
+        manager.close()
+        raise
+
+
+def close_session(session: Any) -> None:
+    try:
+        if isinstance(session, tuple):
+            session[1].close()
+            session[0].close()
+        else:
+            session.close()
+    except Exception:
+        pass
+
+
+def session_query(
+    profile: ResolverProfile,
+    entry: WorkloadEntry,
+    qtype_label: str,
+    qtype_int: int,
+    timeout: float,
+    edns_payload: int,
+    sessions: dict[str, Any],
+    pass_index: int,
+) -> Measurement:
+    query = make_dns_query(entry.domain, qtype_int, edns_payload)
+    make = functools.partial(_measurement, profile, entry, qtype_label, pass_index)
+    http_version = "HTTP/3" if profile.protocol == "DoH3" else ""
+    start = time.perf_counter()
+    for attempt in range(2):
+        reused = profile.resolver_id in sessions
+        try:
+            if not reused:
+                sessions[profile.resolver_id] = open_session(profile, timeout)
+            session = sessions[profile.resolver_id]
+            if profile.protocol == "DoT":
+                response = dns.query.tls(query, session.getpeername()[0], timeout=timeout, sock=session)
+            elif profile.protocol == "DoQ":
+                response = dns.query.quic(query, "", timeout=timeout, connection=session[1])
+            else:
+                # bootstrap_address stops dnspython from re-resolving the hostname on every query.
+                response = dns.query.https(
+                    query, profile.endpoint, timeout=timeout, session=session[1], bootstrap_address=session[2], http_version=dns.query.HTTPVersion.H3
+                )
+            break
+        except (dns.exception.Timeout, TimeoutError):
+            close_session(sessions.pop(profile.resolver_id, None))
+            return make(latency_ms=None, transport_ok=False, semantic_kind="timeout", resp_bytes=0, http_version=http_version)
+        except Exception as exc:
+            close_session(sessions.pop(profile.resolver_id, None))
+            # A reused connection the server closed while idle gets one fresh retry, as HTTP clients do.
+            if reused and attempt == 0:
+                continue
+            kind = "parse_err" if isinstance(exc, dns.exception.FormError) else "other"
+            return make(latency_ms=None, transport_ok=False, semantic_kind=kind, resp_bytes=0, http_version=http_version)
+    end = time.perf_counter()
+    fingerprint, answer_count = fingerprint_response(response)
+    return make(
+        latency_ms=(end - start) * 1000.0,
+        transport_ok=True,
+        semantic_kind=semantic_kind_from_response(response),
+        resp_bytes=len(response.to_wire()),
+        answer_count=answer_count,
+        answer_fingerprint=fingerprint,
+        http_version=http_version,
+    )
+
+
 def progress_line(done: int, total: int, avg_ms: float, eta_s: float) -> str:
     pct = int(done / total * 100) if total else 0
     return f"Progress {done}/{total} ({pct}%) | avg {avg_ms:.0f}ms | ETA {int(eta_s):02d}s"
@@ -1062,13 +1173,17 @@ def run_measurements(
     measurements: list[Measurement] = []
     bootstrap_included: set[str] = set()
     doh_client = httpx.Client(http2=True, verify=True)
+    sessions: dict[str, Any] = {}
     try:
         for pass_index, resolver, entry, qtype in all_tasks:
             label, value = qtype
             if resolver.protocol == "UDP":
                 measurement = udp_query(resolver, entry, label, value, timeout, edns_payload, pass_index)
             else:
-                measurement = doh_query(resolver, entry, label, value, timeout, edns_payload, doh_client, pass_index)
+                if resolver.protocol == "DoH":
+                    measurement = doh_query(resolver, entry, label, value, timeout, edns_payload, doh_client, pass_index)
+                else:
+                    measurement = session_query(resolver, entry, label, value, timeout, edns_payload, sessions, pass_index)
                 if (
                     bootstrap_mode == "measure"
                     and resolver.bootstrap_ms is not None
@@ -1089,6 +1204,8 @@ def run_measurements(
                 time.sleep(pace_ms / 1000.0)
     finally:
         doh_client.close()
+        for session in sessions.values():
+            close_session(session)
     if show_progress and total:
         sys.stderr.write("\n")
     return measurements
@@ -1115,6 +1232,9 @@ def choose_baseline_ids(
         if baseline_id in available_ids and baseline_id not in seen:
             seen.add(baseline_id)
             unique.append(baseline_id)
+    if not unique and not requested:
+        # The default baselines are UDP; with --protocols excluding udp, fall back to the same providers' other transports.
+        return choose_baseline_ids(["cloudflare", "google"], resolvers)
     return unique
 
 
@@ -1267,7 +1387,7 @@ def summarize_resolver(profile: ResolverProfile, measurements: list[Measurement]
     if overall.timeout_pct > 0:
         caveats.append(f"{overall.timeout_pct:.0f}% timeouts")
     if profile.bootstrap_ms is not None:
-        caveats.append(f"DoH bootstrap {profile.bootstrap_ms:.0f}ms measured separately")
+        caveats.append(f"{profile.protocol} bootstrap {profile.bootstrap_ms:.0f}ms measured separately")
     return ResolverResult(profile, overall, cold, warm, score, reasons[:3], caveats[:3])
 
 
@@ -1338,8 +1458,16 @@ def manual_switch_steps(profile: ResolverProfile, target_os: str) -> list[str]:
             f"Set DNS server to `{profile.endpoint}` for the active connection.",
             "Reconnect the interface or run `resolvectl flush-caches` if your system uses systemd-resolved.",
         ]
+    if profile.protocol in {"DoT", "DoQ"}:
+        host = urlparse(profile.endpoint).hostname
+        return [
+            f"Use the {profile.protocol} server `{host}` in a client that supports {profile.protocol} (for example Android Private DNS for DoT, or a local stub such as dnsproxy).",
+            "For system-wide encrypted DNS, use your OS or management profile tooling if it supports custom DoT/DoQ servers.",
+            f"If your OS cannot use {profile.protocol} system-wide, prefer the top UDP recommendation for system DNS.",
+        ]
     return [
-        f"Use the DoH endpoint `{profile.endpoint}` in application or browser DNS settings.",
+        f"Use the DoH endpoint `{profile.endpoint}` in application or browser DNS settings"
+        + (" (HTTP/3 is used automatically when the client supports it)." if profile.protocol == "DoH3" else "."),
         "For system-wide encrypted DNS, use your OS or management profile tooling if it supports custom DoH templates.",
         "If your OS cannot set custom DoH system-wide, prefer the top UDP recommendation for system DNS and use this DoH endpoint in browsers.",
     ]
@@ -1451,6 +1579,15 @@ def https_url_arg(value: str) -> str:
     return value
 
 
+def protocols_arg(value: str) -> list[str]:
+    by_lower = {name.lower(): name for name in PROTOCOLS}
+    chosen = [part.strip().lower() for part in value.split(",") if part.strip()]
+    unknown = [part for part in chosen if part not in by_lower]
+    if not chosen or unknown:
+        raise argparse.ArgumentTypeError(f"invalid protocols {value!r}: expected a comma list of {','.join(by_lower)}")
+    return [by_lower[part] for part in chosen]
+
+
 def qtypes_arg(value: str) -> str:
     try:
         parse_qtypes(value)
@@ -1479,12 +1616,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         subparser.add_argument("--edns-payload", type=edns_payload_arg, default=DEFAULT_EDNS_PAYLOAD, help="EDNS0 UDP payload size.")
         subparser.add_argument("--udp", type=ip_arg, action="append", default=[], help="Add a custom UDP resolver IP. Repeatable.")
         subparser.add_argument("--doh", type=https_url_arg, action="append", default=[], help="Add a custom DoH resolver URL. Repeatable.")
+        subparser.add_argument("--protocols", type=protocols_arg, default=list(PROTOCOLS), help="Comma-separated transports to test: udp,doh,dot,doh3,doq. DoH3 and DoQ need aioquic.")
         subparser.add_argument("--domains", type=positive_int, default=DEFAULT_DOMAINS_COUNT, help="Approximate number of positive domains to include.")
         subparser.add_argument("--seed", type=int, default=None, help="Random seed.")
         subparser.add_argument("--workload", choices=["auto", "browser", "system", "public", "file"], default="auto", help="Workload source.")
         subparser.add_argument("--domains-file", type=str, default=None, help="Read exact workload domains from a file.")
         subparser.add_argument("--family", choices=["auto", "ipv4", "ipv6", "both"], default="auto", help="Filter families when possible.")
-        subparser.add_argument("--bootstrap-mode", choices=["measure", "separate", "skip"], default="separate", help="DoH bootstrap handling.")
+        subparser.add_argument("--bootstrap-mode", choices=["measure", "separate", "skip"], default="separate", help="Hostname bootstrap handling for DoH, DoT, DoH3 and DoQ.")
         subparser.add_argument("--correctness-baseline", action="append", default=[], help="Resolver id or provider name to use as correctness baseline. Repeatable.")
         subparser.add_argument("--pace-ms", type=non_negative_int, default=DEFAULT_PACE_MS, help="Delay between queries to avoid overloading resolvers.")
         subparser.add_argument("--format", choices=["table", "json"], default="table", help="Output format.")
@@ -1517,7 +1655,11 @@ def run_bench_or_recommend(args: argparse.Namespace) -> int:
             "each is sent to every tested resolver. Use --workload public to avoid this.",
             file=sys.stderr,
         )
-    resolvers = build_resolvers(system_state, args.include_current, args.udp, args.doh, args.family)
+    protocols = args.protocols
+    if not dns.quic.have_quic and any(name in protocols for name in QUIC_PROTOCOLS):
+        print("Note: skipping DoH3 and DoQ; install aioquic to test them: pip install 'dnsgauge[quic]'.", file=sys.stderr)
+        protocols = [name for name in protocols if name not in QUIC_PROTOCOLS]
+    resolvers = build_resolvers(system_state, args.include_current, args.udp, args.doh, args.family, protocols)
     resolvers = apply_bootstrap_measurements(resolvers, args.bootstrap_mode, args.family)
     if not resolvers:
         print("No resolvers available for the requested configuration.", file=sys.stderr)

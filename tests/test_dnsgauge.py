@@ -368,6 +368,78 @@ class QueryMappingTests(unittest.TestCase):
         self.assertEqual(m.pass_label, "cold")
 
 
+class SessionQueryTests(unittest.TestCase):
+    entry = dnsgauge.WorkloadEntry("example.com", [("A", 1)], "positive", "public")
+    dot = dnsgauge.ResolverProfile("x-dot", "X", "DoT", "tls://dns.example")
+    doh3 = dnsgauge.ResolverProfile("x-doh3", "X", "DoH3", "https://dns.example/dns-query")
+    doq = dnsgauge.ResolverProfile("x-doq", "X", "DoQ", "quic://dns.example")
+
+    def run_query(self, profile, sessions):
+        return dnsgauge.session_query(profile, self.entry, "A", 1, 1.0, 1232, sessions, 1)
+
+    def response(self):
+        return dns.message.make_response(dns.message.make_query("example.com", "A"))
+
+    def test_dot_reuses_open_session(self) -> None:
+        sock = mock.Mock()
+        sock.getpeername.return_value = ("192.0.2.1", 853)
+        sessions = {}
+        with mock.patch.object(dnsgauge, "open_session", return_value=sock) as opener, mock.patch("dns.query.tls", return_value=self.response()) as tls:
+            first = self.run_query(self.dot, sessions)
+            second = self.run_query(self.dot, sessions)
+        opener.assert_called_once()
+        self.assertTrue(first.transport_ok and second.transport_ok)
+        self.assertIs(tls.call_args.kwargs["sock"], sock)
+        self.assertIs(sessions["x-dot"], sock)
+
+    def test_stale_reused_session_retries_once_with_fresh_connection(self) -> None:
+        stale, fresh = mock.Mock(), mock.Mock()
+        fresh.getpeername.return_value = ("192.0.2.1", 853)
+        stale.getpeername.return_value = ("192.0.2.1", 853)
+        sessions = {"x-dot": stale}
+        with mock.patch.object(dnsgauge, "open_session", return_value=fresh), mock.patch("dns.query.tls", side_effect=[EOFError(), self.response()]):
+            m = self.run_query(self.dot, sessions)
+        self.assertTrue(m.transport_ok)
+        stale.close.assert_called_once()
+        self.assertIs(sessions["x-dot"], fresh)
+
+    def test_fresh_session_failure_is_not_retried(self) -> None:
+        sessions = {}
+        with mock.patch.object(dnsgauge, "open_session", side_effect=OSError("refused")) as opener:
+            m = self.run_query(self.dot, sessions)
+        opener.assert_called_once()
+        self.assertEqual((m.semantic_kind, m.transport_ok, m.latency_ms), ("other", False, None))
+        self.assertEqual(sessions, {})
+
+    def test_timeout_drops_session_without_retry(self) -> None:
+        conn = (mock.Mock(), mock.Mock(), "192.0.2.1")
+        sessions = {"x-doq": conn}
+        with mock.patch("dns.query.quic", side_effect=dns.exception.Timeout()) as quic:
+            m = self.run_query(self.doq, sessions)
+        quic.assert_called_once()
+        self.assertEqual((m.semantic_kind, m.latency_ms), ("timeout", None))
+        self.assertEqual(sessions, {})
+
+    def test_doh3_passes_bootstrap_address_and_labels_http3(self) -> None:
+        conn = (mock.Mock(), mock.Mock(), "192.0.2.1")
+        with mock.patch("dns.query.https", return_value=self.response()) as https:
+            m = self.run_query(self.doh3, {"x-doh3": conn})
+        self.assertEqual(https.call_args.kwargs["bootstrap_address"], "192.0.2.1")
+        self.assertIs(https.call_args.kwargs["session"], conn[1])
+        self.assertEqual(https.call_args.kwargs["http_version"], dns.query.HTTPVersion.H3)
+        self.assertEqual((m.http_version, m.protocol), ("HTTP/3", "DoH3"))
+
+    def test_run_measurements_closes_sessions(self) -> None:
+        sock = mock.Mock()
+        sock.getpeername.return_value = ("192.0.2.1", 853)
+        with mock.patch.object(dnsgauge, "open_session", return_value=sock), mock.patch("dns.query.tls", return_value=self.response()), mock.patch("time.sleep"):
+            measurements = dnsgauge.run_measurements(
+                [self.dot], [self.entry], passes=2, timeout=1.0, edns_payload=1232, pace_ms=0, seed=1, bootstrap_mode="skip", show_progress=False
+            )
+        self.assertEqual([m.protocol for m in measurements], ["DoT", "DoT"])
+        sock.close.assert_called_once()
+
+
 class HelperTests(unittest.TestCase):
     def test_percentile(self) -> None:
         self.assertIsNone(dnsgauge.percentile([], 50))
@@ -419,6 +491,13 @@ class ArgsTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     dnsgauge.parse_args(argv)
 
+    def test_protocols(self) -> None:
+        self.assertEqual(dnsgauge.parse_args([]).protocols, list(dnsgauge.PROTOCOLS))
+        self.assertEqual(dnsgauge.parse_args(["--protocols", "DOT, doq"]).protocols, ["DoT", "DoQ"])
+        for bad in ["dns", "", "udp,tcp"]:
+            with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                dnsgauge.parse_args(["--protocols", bad])
+
     def test_good_values(self) -> None:
         args = dnsgauge.parse_args(["--udp", "192.0.2.1", "--doh", "https://x.example/dns-query", "--pace-ms", "0", "--workload", "file", "--domains-file", "f"])
         self.assertEqual((args.udp, args.doh, args.pace_ms), (["192.0.2.1"], ["https://x.example/dns-query"], 0))
@@ -443,6 +522,23 @@ class ResolverSelectionTests(unittest.TestCase):
         self.assertEqual(dnsgauge.choose_baseline_ids([], resolvers), ["current-1", "cloudflare-udp-v4", "google-udp-v4"])
         self.assertEqual(dnsgauge.choose_baseline_ids(["google-udp-v4", "GOOGLE-UDP-V4", "google-udp-v4"], resolvers), ["google-udp-v4"])
         self.assertEqual(dnsgauge.choose_baseline_ids(["nope"], resolvers), [])
+
+    def test_same_url_kept_for_doh_and_doh3_and_protocol_filter(self) -> None:
+        state = dnsgauge.SystemState("linux")
+        resolvers = dnsgauge.build_resolvers(state, False, [], [], "auto")
+        url = "https://cloudflare-dns.com/dns-query"
+        self.assertEqual(sorted(r.protocol for r in resolvers if r.endpoint == url), ["DoH", "DoH3"])
+        only = dnsgauge.build_resolvers(state, False, ["192.0.2.1"], [], "auto", ["DoT", "DoQ"])
+        self.assertEqual({r.protocol for r in only}, {"DoT", "DoQ"})
+
+    def test_baselines_fall_back_when_udp_excluded(self) -> None:
+        resolvers = dnsgauge.build_resolvers(dnsgauge.SystemState("linux"), False, [], [], "auto", ["DoT"])
+        self.assertEqual(dnsgauge.choose_baseline_ids([], resolvers), ["cloudflare-dot", "google-dot"])
+        self.assertEqual(dnsgauge.choose_baseline_ids(["nope"], resolvers), [])
+
+    def test_switch_steps_name_dot_host(self) -> None:
+        steps = dnsgauge.manual_switch_steps(dnsgauge.ResolverProfile("q", "Quad9", "DoT", "tls://dns.quad9.net"), "macos")
+        self.assertIn("`dns.quad9.net`", steps[0])
 
     def test_results_table_shows_endpoint_for_current_and_custom(self) -> None:
         def result(profile):
@@ -559,6 +655,24 @@ class MainTests(unittest.TestCase):
                 err.getvalue().strip().splitlines()[0],
                 "Note: using 4 hostnames from local browser history; each is sent to every tested resolver. Use --workload public to avoid this.",
             )
+
+
+class QuicAvailabilityTests(unittest.TestCase):
+    def test_quic_protocols_skipped_with_note_when_aioquic_missing(self) -> None:
+        seen = {}
+
+        def fake_build(*args):
+            seen["protocols"] = args[-1]
+            return []
+
+        err = io.StringIO()
+        with mock.patch.object(dnsgauge.dns.quic, "have_quic", False), mock.patch.object(dnsgauge, "discover_system_state", return_value=dnsgauge.SystemState("linux")), mock.patch.object(
+            dnsgauge, "build_resolvers", side_effect=fake_build
+        ), mock.patch("sys.stderr", err):
+            rc = dnsgauge.main(["bench", "--workload", "public", "--protocols", "dot,doh3,doq"])
+        self.assertEqual(rc, 1)  # fake_build returns no resolvers
+        self.assertEqual(seen["protocols"], ["DoT"])
+        self.assertIn("skipping DoH3 and DoQ", err.getvalue())
 
 
 class VersionTests(unittest.TestCase):
