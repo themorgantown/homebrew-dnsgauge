@@ -19,7 +19,7 @@ DNSgauge no longer presents itself as an “absolute fastest DNS benchmark.” I
 ## Features
 
 - `recommend`, `bench`, and `inspect` subcommands
-- UDP and DoH benchmarking
+- UDP, DoH, DoT, DoH3 (HTTP/3) and DoQ (DNS over QUIC) benchmarking
 - macOS, Linux, and Windows resolver discovery
 - Current resolver inclusion by default
 - Correctness-aware scoring with baseline comparison
@@ -57,6 +57,13 @@ pipx install .
 uv tool install .
 ```
 
+### DoH3 and DoQ
+DoH3 and DoQ need the optional `aioquic` package. Without it, DNSgauge skips those two protocols and prints a note.
+```bash
+pipx install '.[quic]'      # or: uv tool install '.[quic]', pip install '.[quic]'
+```
+The Homebrew formula does not include `aioquic` yet, so Homebrew installs test UDP, DoH and DoT only.
+
 ### Source Install
 ```bash
 python3 -m venv .venv
@@ -92,6 +99,11 @@ One domain per line; `#` starts a comment.
 dnsgauge recommend --family ipv6
 ```
 
+### Test Only Some Transports
+```bash
+dnsgauge recommend --protocols dot,doh3,doq
+```
+
 ### Browser-History-Based Workload
 ```bash
 dnsgauge recommend --workload browser
@@ -122,7 +134,8 @@ Shows detected interfaces, system resolvers, resolver family, and notes like spl
 | `--workload {auto,browser,system,public,file}` | Choose where test domains come from |
 | `--domains-file PATH` | Use an exact domain list |
 | `--family {auto,ipv4,ipv6,both}` | Filter by address family where possible |
-| `--bootstrap-mode {measure,separate,skip}` | Control how DoH hostname bootstrap resolution is handled |
+| `--protocols LIST` | Transports to test, comma-separated: `udp,doh,dot,doh3,doq` (default: all) |
+| `--bootstrap-mode {measure,separate,skip}` | Control how hostname bootstrap resolution is handled for DoH, DoT, DoH3 and DoQ |
 | `--correctness-baseline VALUE` | Add a baseline resolver id or provider name |
 | `--include-current` / `--no-current` | Include or skip current system resolvers |
 | `--format {table,json}` | Human or machine-readable output |
@@ -241,7 +254,8 @@ The `Release` workflow runs CI, publishes the GitHub release, and updates `url` 
 - DoH bootstrap timing is measured separately, but transport stacks can still behave differently in real applications.
 - Answer correctness uses conservative heuristics to avoid false positives, especially for CDN-heavy `A` and `AAAA` records.
 - System-wide custom DoH configuration is still OS-specific; DNSgauge only prints manual guidance.
-- DoT is not implemented yet.
+- DoT, DoH3 and DoQ defaults cover only providers that served each protocol when last checked: DoT for all six; DoH3 for all except OpenDNS; DoQ for Quad9, AdGuard and NextDNS.
+- DoT, DoH3 and DoQ keep one connection per resolver open for the run, as DoH already does: the first query to each resolver includes the TLS or QUIC handshake, and later queries reuse the connection. A connection the server closed while idle is reopened once.
 
 ## License
 
