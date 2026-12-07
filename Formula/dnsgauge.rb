@@ -1,7 +1,7 @@
 class Dnsgauge < Formula
   include Language::Python::Virtualenv
 
-  desc "DNS response testing tool (UDP + DoH) with live status and ETA"
+  desc "DNS response testing tool (UDP, DoH, DoT) with live status and ETA"
   homepage "https://github.com/themorgantown/homebrew-dnsgauge"
   url "https://github.com/themorgantown/homebrew-dnsgauge/archive/refs/tags/v1.3.0.tar.gz"
   sha256 "cabfd058ff0f2e18503f255c2dddda3fa9a9815cf4b5c198c493db5325cad055"
