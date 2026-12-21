@@ -132,28 +132,34 @@ Shows detected interfaces, system resolvers, resolver family, and notes like spl
 
 | Flag | Meaning |
 | :--- | :--- |
-| `--workload {auto,browser,system,public,file}` | Choose where test domains come from |
+| `--workload {auto,browser,system,public,file}` | Choose where test domains come from (default `public`). `auto` and `browser` read local browser history and send those hostnames to every tested resolver |
+| `--no-dnssec-check` | Skip the DNSSEC probe (one extra query per resolver for `dnssec-failed.org`, which a validating resolver answers with SERVFAIL) |
 | `--domains-file PATH` | Use an exact domain list |
 | `--family {auto,ipv4,ipv6,both}` | `ipv4`/`ipv6` pin every transport to that family (DoH then ignores proxy environment variables). `auto` (default) adds the IPv6 UDP defaults only when a 1s test query to `2606:4700:4700::1111` gets a reply; `both` always adds them |
 | `--protocols LIST` | Transports to test, comma-separated: `udp,doh,dot,doh3,doq` (default: all) |
-| `--bootstrap-mode {measure,separate,skip}` | Control how hostname bootstrap resolution is handled for DoH, DoT, DoH3 and DoQ |
+| `--bootstrap-mode {measure,separate,skip}` | Time the hostname lookup for DoH, DoT, DoH3 and DoQ and report it separately (`separate`, default), or `skip` it. `measure` is kept and now does the same as `separate`: the lookup time is no longer added to any query latency |
 | `--correctness-baseline VALUE` | Add a baseline resolver id or provider name |
 | `--include-current` / `--no-current` | Include or skip current system resolvers |
 | `--format {table,json}` | Human or machine-readable output |
 | `--passes N` | Number of passes; pass 1 is cold, later passes are warm |
-| `--pace-ms N` | Delay between queries to reduce load bias |
+| `--pace-ms N` | Delay between queries to the same resolver, to reduce load bias (default 40) |
+| `--workers N` | Resolvers benchmarked in parallel (default 4; 1 is sequential). Each resolver's queries stay sequential |
+| `--max-consecutive-failures N` | Stop querying a resolver after N transport failures in a row (default 5; 0 disables) |
+| `--seed N` | Reproducible workload and per-resolver query order |
 
 ## How DNSgauge Decides
 
 ### 1. Workload Selection
-Default workload mode is `auto`.
+Default workload mode is `public`: a built-in corpus of popular domains, plus controlled NXDOMAIN test cases added automatically.
 
-Priority:
-1. Browser history, if recent domains can be read locally
-2. Public fallback corpus
-3. Controlled NXDOMAIN test cases added automatically
+Opt in to other sources with `--workload browser` (browser history), `--workload auto` (browser history if readable, else the public corpus), `--workload system`, or `--domains-file`.
 
-You can override this with `--workload system`, `--workload public`, or `--domains-file`.
+### Answer validation
+- HTTPS/SVCB answers are compared on priority, target and the `alpn`, `port`, `no-default-alpn` and `mandatory` params only; `ipv4hint`, `ipv6hint` and `ech` vary by CDN location and are ignored.
+- A/AAAA answers made only of unspecified, loopback, private, CGNAT (100.64/10) or link-local addresses are `blocked` (a sinkhole) when a baseline answered with a public address. If the baseline is private too, nothing is flagged.
+- Each default resolver has a filtering `policy` (`unfiltered`, `malware`, `adblock`; current and custom resolvers are `unknown`). For `malware` and `adblock` resolvers, `blocked` and NXDOMAIN answers for names a baseline resolves are counted in `filtered_pct`, not `suspicious_pct`, and add a caveat like `blocked 12% of queries (adblock policy)`. They still do not count as correct.
+- After its queries each resolver gets one `dnssec-failed.org` A query. SERVFAIL sets `dnssec_validating` to true, NOERROR to false (with a caveat), timeout or error to null. The probe is not part of any statistic and is skipped when the circuit breaker opened.
+- JSON results add `policy`, `filtered_pct` and `dnssec_validating`; each measurement adds `policy`.
 
 ### 2. Correctness Validation
 DNSgauge does not treat “a response arrived” as enough.
@@ -195,6 +201,13 @@ Printed before results to avoid benchmarking without context. This section attem
 
 If you only run one pass, warm metrics are intentionally blank.
 
+Each resolver runs all of pass 1 before pass 2, in its own shuffled order.
+
+### Setup Time, Reconnects and Skipped Queries
+- DoH, DoT, DoH3 and DoQ get one unscored `. NS` query first. Its latency, TCP/TLS/QUIC handshake included, is the JSON field `setup_ms` (`null` if it failed, and for UDP). Cold and warm latencies therefore exclude the handshake. `bootstrap_ms` (hostname lookup) is reported next to it.
+- A DoT, DoH3 or DoQ connection the server closed while idle is reopened, and only the successful attempt is timed. JSON counts these in `reconnects` (per resolver) and flags the query with `reconnected`. DoH reconnects happen inside the HTTP client and are not counted.
+- After `--max-consecutive-failures` transport failures in a row, the resolver's remaining queries are recorded as failed with `semantic_kind: "skipped"`, so totals stay comparable. JSON sets `circuit_open` and a caveat says so.
+
 ### Recommendation Confidence
 Confidence is based on:
 
@@ -206,8 +219,8 @@ Confidence is based on:
 
 Browser-history workload mode reads history locally:
 
-- the default `auto` workload reads recent browser-history hostnames when it can (Chrome, Edge, Brave, Safari and Firefox on macOS)
-- each hostname is sent to every tested resolver, and a notice is printed when this happens; use `--workload public` to avoid it
+- the opt-in `auto` and `browser` workloads read recent browser-history hostnames when they can (Chrome, Edge, Brave, Safari and Firefox on macOS)
+- each hostname is sent to every tested resolver, and a notice is printed when this happens; the default `public` workload avoids it
 - DNSgauge does not upload browsing history anywhere else
 - no telemetry is sent
 - if history cannot be read, DNSgauge falls back to the public corpus
@@ -254,12 +267,13 @@ The `Release` workflow runs CI, publishes the GitHub release, and updates `url` 
 
 ## Limitations
 
+- Resolvers run in parallel, so on a slow or saturated link they can affect each other's latency; use `--workers 1` to rule that out.
 - Bootstrap timing looks up each endpoint hostname once per run; transports that share a hostname report the same value. IP-literal endpoints have no bootstrap time.
 - DoH bootstrap timing is measured separately, but transport stacks can still behave differently in real applications.
 - Answer correctness uses conservative heuristics to avoid false positives, especially for CDN-heavy `A` and `AAAA` records.
 - System-wide custom DoH configuration is still OS-specific; DNSgauge only prints manual guidance.
 - DoT, DoH3 and DoQ defaults cover only providers that served each protocol when last checked: DoT for all six; DoH3 for all except OpenDNS; DoQ for Quad9, AdGuard and NextDNS.
-- DoT, DoH3 and DoQ keep one connection per resolver open for the run, as DoH already does: the first query to each resolver includes the TLS or QUIC handshake, and later queries reuse the connection. A connection the server closed while idle is reopened once. A DoH3 or DoQ connect tries one address per IP family and splits `--timeout` between them.
+- DoT, DoH3 and DoQ keep one connection per resolver open for the run, as DoH already does: the priming query pays for the TLS or QUIC handshake, and later queries reuse the connection. A connection the server closed while idle is reopened once. A DoH3 or DoQ connect tries one address per IP family and splits `--timeout` between them.
 
 ## License
 

@@ -9,7 +9,9 @@ from unittest import mock
 
 import dns.flags
 import dns.message
+import dns.rcode
 import dns.rdatatype
+import dns.rrset
 import httpx
 
 import sys
@@ -503,10 +505,159 @@ class SessionQueryTests(unittest.TestCase):
         sock.getpeername.return_value = ("192.0.2.1", 853)
         with mock.patch.object(dnsgauge, "open_session", return_value=sock), mock.patch("dns.query.tls", return_value=self.response()), mock.patch("time.sleep"):
             measurements = dnsgauge.run_measurements(
-                [self.dot], [self.entry], passes=2, timeout=1.0, edns_payload=1232, pace_ms=0, seed=1, bootstrap_mode="skip", show_progress=False
+                [self.dot], [self.entry], passes=2, timeout=1.0, edns_payload=1232, pace_ms=0, seed=1, show_progress=False
             )
         self.assertEqual([m.protocol for m in measurements], ["DoT", "DoT"])
         sock.close.assert_called_once()
+
+
+class RunnerTests(unittest.TestCase):
+    udp = [dnsgauge.ResolverProfile(name, "P", "UDP", "192.0.2.1") for name in ("a", "b", "c")]
+    workload = [dnsgauge.WorkloadEntry(f"d{i}.example", [("A", 1), ("AAAA", 28)], "positive", "public") for i in range(4)]
+
+    def run_udp(self, resolvers=None, ok=lambda profile, entry: True, **kwargs):
+        def query(profile, entry, label, value, timeout, edns, pass_index):
+            good = ok(profile, entry)
+            return make_measurement(
+                profile.resolver_id, domain=entry.domain, qtype=label, pass_index=pass_index,
+                transport_ok=good, semantic_kind="ok" if good else "timeout", latency_ms=10.0 if good else None,
+            )
+
+        args = dict(passes=2, timeout=1.0, edns_payload=1232, pace_ms=0, seed=7, show_progress=False)
+        args.update(kwargs)
+        with mock.patch.object(dnsgauge, "udp_query", side_effect=query):
+            return dnsgauge.run_measurements(resolvers or self.udp, self.workload, **args)
+
+    @staticmethod
+    def keys(measurements):
+        return [(m.resolver_id, m.pass_index, m.domain, m.qtype) for m in measurements]
+
+    def test_seed_gives_each_resolver_its_own_reproducible_order(self) -> None:
+        first = self.keys(self.run_udp())
+        self.assertEqual(first, self.keys(self.run_udp()))
+        orders = {name: [k[1:] for k in first if k[0] == name] for name in "abc"}
+        self.assertNotEqual(orders["a"], orders["b"])
+        # an order depends on the resolver id alone, not on which other resolvers run
+        self.assertEqual([k[1:] for k in self.keys(self.run_udp([self.udp[1]]))], orders["b"])
+        for order in orders.values():
+            self.assertEqual([k[0] for k in order], [1] * 8 + [2] * 8)
+            self.assertNotEqual([k[1:] for k in order[:8]], [k[1:] for k in order[8:]])
+
+    def test_worker_count_does_not_change_results_or_their_order(self) -> None:
+        self.assertEqual(self.keys(self.run_udp(workers=1)), self.keys(self.run_udp(workers=4)))
+
+    def test_resolvers_run_in_parallel(self) -> None:
+        barrier = dnsgauge.threading.Barrier(3, timeout=5)
+
+        def ok(profile, entry):
+            barrier.wait()  # raises unless all three resolvers are in flight at once
+            return True
+
+        self.assertEqual(len(self.run_udp(ok=ok, workers=3)), 48)
+
+    def test_breaker_skips_the_rest(self) -> None:
+        stats = {}
+        calls = []
+
+        def ok(profile, entry):
+            calls.append(profile.resolver_id)
+            return profile.resolver_id != "a"
+
+        measurements = self.run_udp(ok=ok, max_consecutive_failures=3, stats=stats, dnssec_check=False)
+        self.assertEqual((calls.count("a"), calls.count("b")), (3, 16))
+        rows = [m for m in measurements if m.resolver_id == "a"]
+        self.assertEqual([m.semantic_kind for m in rows], ["timeout"] * 3 + ["skipped"] * 13)
+        self.assertTrue(all(not m.transport_ok and m.latency_ms is None for m in rows))
+        self.assertEqual([m.pass_label for m in rows].count("warm"), 8)
+        dnsgauge.apply_correctness_validation(measurements, ["b"])
+        results = {r.profile.resolver_id: r for r in dnsgauge.build_results(self.udp, measurements, stats)}
+        self.assertEqual(results["a"].overall.n, results["b"].overall.n)
+        self.assertEqual(results["a"].caveats[0], "stopped after 3 consecutive failures")
+        payload = {row["resolver"]["resolver_id"]: row for row in dnsgauge.bench_rows(list(results.values()))}
+        self.assertEqual((payload["a"]["circuit_open"], payload["b"]["circuit_open"]), (True, False))
+
+    def test_breaker_needs_consecutive_failures_and_can_be_disabled(self) -> None:
+        count = iter(range(1000))
+        alternating = self.run_udp([self.udp[0]], ok=lambda p, e: next(count) % 2 == 0, max_consecutive_failures=2)
+        self.assertNotIn("skipped", [m.semantic_kind for m in alternating])
+        down = self.run_udp([self.udp[0]], ok=lambda p, e: False, max_consecutive_failures=0)
+        self.assertEqual([m.semantic_kind for m in down], ["timeout"] * 16)
+
+    def test_priming_query_fills_setup_ms_and_is_not_measured(self) -> None:
+        profiles = [
+            dnsgauge.ResolverProfile(f"x-{p.lower()}", "X", p, "https://dns.example/dns-query", bootstrap_ms=500.0)
+            for p in dnsgauge.ENCRYPTED_PROTOCOLS
+        ]
+        seen = []
+
+        def query(profile, entry, label, *args, **kwargs):
+            seen.append((profile.resolver_id, entry.domain, label))
+            priming = entry.domain == "."
+            return make_measurement(profile.resolver_id, domain=entry.domain, latency_ms=99.0 if priming else 10.0)
+
+        stats = {}
+        with mock.patch.object(dnsgauge, "doh_query", side_effect=query), mock.patch.object(dnsgauge, "session_query", side_effect=query):
+            measurements = dnsgauge.run_measurements(profiles, self.workload, 1, 1.0, 1232, 0, 1, False, stats=stats, dnssec_check=False)
+        for profile in profiles:
+            own = [s for s in seen if s[0] == profile.resolver_id]
+            self.assertEqual(own[0][1:], (".", "NS"))
+            self.assertEqual(len(own), 9)
+        self.assertEqual({m.latency_ms for m in measurements}, {10.0})  # no setup or bootstrap time added
+        self.assertEqual(len(measurements), 32)
+        rows = dnsgauge.bench_rows(dnsgauge.build_results(profiles, measurements, stats))
+        self.assertEqual({(r["setup_ms"], r["bootstrap_ms"]) for r in rows}, {(99.0, 500.0)})
+
+    def test_failed_priming_is_not_a_measurement(self) -> None:
+        stats = {}
+        profile = dnsgauge.ResolverProfile("x-dot", "X", "DoT", "tls://dns.example")
+        with mock.patch.object(dnsgauge, "open_session", side_effect=OSError("down")):
+            measurements = dnsgauge.run_measurements(
+                [profile], self.workload[:1], 1, 1.0, 1232, 0, 1, False, max_consecutive_failures=2, stats=stats
+            )
+        self.assertEqual([m.semantic_kind for m in measurements], ["other", "other"])
+        self.assertIsNone(stats["x-dot"].setup_ms)
+
+    def test_reconnect_time_is_excluded_and_counted(self) -> None:
+        profile = dnsgauge.ResolverProfile("x-dot", "X", "DoT", "tls://dns.example")
+        clock = [0.0]
+        response = dns.message.make_response(dns.message.make_query("example.com", "A"))
+
+        def spend(seconds, result):
+            clock[0] += seconds
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        sock = mock.Mock()
+        sock.getpeername.return_value = ("192.0.2.1", 853)
+        # priming, then a query on a connection the server dropped, its retry, and one more
+        replies = iter([(0.02, response), (0.7, EOFError()), (0.03, response), (0.04, response)])
+        stats = {}
+        with mock.patch("time.perf_counter", side_effect=lambda: clock[0]), mock.patch.object(
+            dnsgauge, "open_session", side_effect=lambda *a: spend(0.5, sock)
+        ), mock.patch("dns.query.tls", side_effect=lambda *a, **k: spend(*next(replies))):
+            measurements = dnsgauge.run_measurements([profile], self.workload[:1], 1, 1.0, 1232, 0, 1, False, stats=stats)
+        self.assertAlmostEqual(stats["x-dot"].setup_ms, 520.0)  # handshake included
+        self.assertEqual([round(m.latency_ms) for m in measurements], [30, 40])
+        self.assertEqual([m.reconnected for m in measurements], [True, False])
+        self.assertEqual(stats["x-dot"].reconnects, 1)
+        results = dnsgauge.build_results([profile], measurements, stats)
+        self.assertEqual(dnsgauge.bench_rows(results)[0]["reconnects"], 1)
+
+    def test_eta_accounts_for_workers(self) -> None:
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err), mock.patch("time.sleep"):
+            self.run_udp(self.udp[:2], passes=1, pace_ms=990, workers=2, show_progress=True)
+        self.assertIn("Progress 1/16 (6%) | avg 10ms | ETA 07s", err.getvalue())  # 1s * 15 left / 2
+
+    def test_runner_flags(self) -> None:
+        args = dnsgauge.parse_args([])
+        self.assertEqual((args.workers, args.max_consecutive_failures), (4, 5))
+        args = dnsgauge.parse_args(["--workers", "1", "--max-consecutive-failures", "0"])
+        self.assertEqual((args.workers, args.max_consecutive_failures), (1, 0))
+        for argv in (["--workers", "0"], ["--workers", "x"], ["--max-consecutive-failures", "-1"]):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                dnsgauge.parse_args(argv)
 
 
 class HelperTests(unittest.TestCase):
@@ -528,7 +679,7 @@ class HelperTests(unittest.TestCase):
             dnsgauge.run_measurements(
                 [dnsgauge.ResolverProfile("r", "P", "UDP", "1.1.1.1")],
                 [dnsgauge.WorkloadEntry("example.com", [("A", 1)] * 2, "positive", "public")],
-                passes=1, timeout=1.0, edns_payload=1232, pace_ms=900, seed=1, bootstrap_mode="skip", show_progress=True,
+                passes=1, timeout=1.0, edns_payload=1232, pace_ms=900, seed=1, show_progress=True,
             )
         self.assertIn("ETA 01s", err.getvalue())  # (100 + 900)ms * 1 remaining
         self.assertTrue(err.getvalue().endswith("\n"))
@@ -734,6 +885,27 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual((doh.bootstrap_ms, doh.bootstrap_families), (dot.bootstrap_ms, dot.bootstrap_families))
         self.assertIsNotNone(dot.bootstrap_ms)
 
+    def test_bootstrap_preserves_policy(self) -> None:
+        with mock.patch.object(dnsgauge, "measure_doh_bootstrap", return_value=(1.0, ("ipv4",))):
+            out = dnsgauge.apply_bootstrap_measurements(list(dnsgauge.DEFAULT_RESOLVERS), "separate", "auto")
+        self.assertEqual([p.policy for p in out], [p.policy for p in dnsgauge.DEFAULT_RESOLVERS])
+        self.assertIn("adblock", {p.policy for p in out})
+
+    def test_breaker_not_open_when_last_query_fails(self) -> None:
+        profile = dnsgauge.ResolverProfile("x", "X", "UDP", "192.0.2.1")
+        stats = {}
+        bad = lambda p, entry, *a, **k: make_measurement(p.resolver_id, domain=entry.domain, transport_ok=False, semantic_kind="timeout")
+        workload = [dnsgauge.WorkloadEntry("example.com", [("A", 1)], "positive", "public")]
+        with mock.patch.object(dnsgauge, "udp_query", side_effect=bad):
+            dnsgauge.run_measurements([profile], workload, 1, 1.0, 1232, 0, 1, False, stats=stats, max_consecutive_failures=1)
+        self.assertEqual(stats["x"].circuit_failures, 0)
+
+    def test_dnssec_caveat_survives_cap(self) -> None:
+        profile = dnsgauge.ResolverProfile("x", "X", "UDP", "192.0.2.1")
+        ms = [make_measurement("x", transport_ok=False, semantic_kind="timeout")]
+        result = dnsgauge.summarize_resolver(profile, ms, dnsgauge.ResolverStats(circuit_failures=5, dnssec_validating=False))
+        self.assertIn("does not validate DNSSEC", result.caveats)
+
 
 class MainTests(unittest.TestCase):
     def run_main(self, argv):
@@ -830,10 +1002,10 @@ class FamilyTests(unittest.TestCase):
     def test_doh_client_binds_requested_family(self) -> None:
         for mode, address in (("ipv4", "0.0.0.0"), ("ipv6", "::")):
             with mock.patch("httpx.HTTPTransport") as transport, mock.patch("httpx.Client"):
-                dnsgauge.run_measurements([], [], 1, 1.0, 1232, 0, 1, "skip", False, family_mode=mode)
+                dnsgauge.run_measurements([], [], 1, 1.0, 1232, 0, 1, False, family_mode=mode)
             transport.assert_called_once_with(http2=True, verify=True, local_address=address)
         with mock.patch("httpx.HTTPTransport") as transport, mock.patch("httpx.Client"):
-            dnsgauge.run_measurements([], [], 1, 1.0, 1232, 0, 1, "skip", False)
+            dnsgauge.run_measurements([], [], 1, 1.0, 1232, 0, 1, False)
         transport.assert_not_called()
 
     def test_family_flag_reaches_run_measurements(self) -> None:
@@ -916,3 +1088,130 @@ class VersionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def answer(rdtype, *texts, rcode=dns.rcode.NOERROR):
+    response = dns.message.make_response(dns.message.make_query("example.com", rdtype))
+    response.set_rcode(rcode)
+    if texts:
+        response.answer.append(dns.rrset.from_text_list("example.com.", 60, "IN", rdtype, texts))
+    return response
+
+
+class ValidationExtrasTests(unittest.TestCase):
+    def validate(self, baseline_fp, fp, qtype="A", policy="unknown", kind="ok", count=1):
+        base = make_measurement("cloudflare-udp-v4", qtype=qtype, answer_count=1, answer_fingerprint=baseline_fp)
+        other = make_measurement("x", qtype=qtype, semantic_kind=kind, answer_count=count, answer_fingerprint=fp, policy=policy)
+        dnsgauge.apply_correctness_validation([base, other], ["cloudflare-udp-v4"])
+        return other
+
+    def test_https_fingerprint_ignores_hints_and_ech(self) -> None:
+        a = dnsgauge.fingerprint_response(answer("HTTPS", "1 . alpn=h2,h3 ipv4hint=192.0.2.1 ipv6hint=2001:db8::1 port=8443"))[0]
+        b = dnsgauge.fingerprint_response(answer("HTTPS", "1 . alpn=h2,h3 ipv4hint=198.51.100.7 port=8443"))[0]
+        c = dnsgauge.fingerprint_response(answer("HTTPS", "1 . alpn=h2 port=8443"))[0]
+        self.assertEqual(a, b)
+        self.assertNotEqual(a, c)
+        self.assertEqual(self.validate(a, b, "HTTPS").correctness, "match")
+        self.assertEqual(self.validate(a, c, "HTTPS").correctness, "content_mismatch")
+
+    def test_sinkhole_is_blocked_only_when_baseline_is_public(self) -> None:
+        for sink in ("0.0.0.0", "127.0.0.1", "10.1.2.3", "192.168.0.1", "100.64.0.9", "169.254.1.1"):
+            self.assertEqual(self.validate("A:93.184.216.34", f"A:{sink}").correctness, "blocked", sink)
+        self.assertEqual(self.validate("AAAA:2606:4700::1", "AAAA:fd00::1", "AAAA").correctness, "blocked")
+        self.assertEqual(self.validate("AAAA:2606:4700::1", "AAAA:::", "AAAA").correctness, "blocked")
+        self.assertEqual(self.validate("A:93.184.216.34", "A:10.0.0.1|A:93.184.216.35").correctness, "match")
+        self.assertEqual(self.validate("A:10.0.0.5", "A:10.0.0.1").correctness, "match")  # internal name
+
+    def test_filtering_policy_counts_blocks_as_filtered_not_suspicious(self) -> None:
+        for policy, filtered in (("adblock", 100.0), ("malware", 100.0), ("unfiltered", 0.0), ("unknown", 0.0)):
+            for fp, kind in (("A:0.0.0.0", "ok"), ("", "nxdomain")):
+                m = self.validate("A:93.184.216.34", fp, policy=policy, kind=kind, count=1 if fp else 0)
+                metrics = dnsgauge.aggregate_metrics([m])
+                self.assertNotEqual(m.correctness, "match")
+                self.assertEqual(metrics.correctness_pct, 0.0)
+                self.assertEqual((metrics.filtered_pct, metrics.suspicious_pct), (filtered, 100.0 - filtered), (policy, fp))
+        profile = dnsgauge.ResolverProfile("a", "AdGuard", "UDP", "94.140.14.14", policy="adblock")
+        m = self.validate("A:93.184.216.34", "A:0.0.0.0", policy="adblock")
+        result = dnsgauge.summarize_resolver(profile, [m])
+        self.assertIn("blocked 100% of queries (adblock policy)", result.caveats)
+        row = dnsgauge.bench_rows([result])[0]
+        self.assertEqual((row["policy"], row["filtered_pct"]), ("adblock", 100.0))
+
+    def test_default_policies(self) -> None:
+        by_provider = {}
+        for p in dnsgauge.DEFAULT_RESOLVERS:
+            by_provider.setdefault(p.provider, set()).add(p.policy)
+        self.assertEqual(
+            by_provider,
+            {"Cloudflare": {"unfiltered"}, "Google": {"unfiltered"}, "NextDNS": {"unfiltered"}, "Quad9": {"malware"}, "OpenDNS": {"malware"}, "AdGuard": {"adblock"}},
+        )
+        self.assertEqual(dnsgauge.ResolverProfile("c", "Custom", "UDP", "192.0.2.1").policy, "unknown")
+
+
+class DnssecProbeTests(unittest.TestCase):
+    workload = [dnsgauge.WorkloadEntry("example.com", [("A", 1)], "positive", "public")]
+
+    def run_probe(self, kind="servfail", ok=True, protocol="UDP", **kwargs):
+        calls = []
+
+        def query(profile, entry, label, *a, **k):
+            calls.append(entry.domain)
+            if entry.domain == "dnssec-failed.org":
+                return make_measurement(profile.resolver_id, domain=entry.domain, semantic_kind=kind if ok else "timeout", transport_ok=ok)
+            return make_measurement(profile.resolver_id, domain=entry.domain, **kwargs)
+
+        profile = dnsgauge.ResolverProfile("x", "X", protocol, "192.0.2.1")
+        stats = {}
+        with mock.patch.object(dnsgauge, "udp_query", side_effect=query):
+            measurements = dnsgauge.run_measurements([profile], self.workload, 1, 1.0, 1232, 0, 1, False, stats=stats)
+        return measurements, stats["x"], calls, profile
+
+    def test_servfail_means_validating_and_probe_is_not_measured(self) -> None:
+        measurements, state, calls, _ = self.run_probe("servfail")
+        self.assertIs(state.dnssec_validating, True)
+        self.assertEqual(calls, ["example.com", "dnssec-failed.org"])
+        self.assertEqual([m.domain for m in measurements], ["example.com"])
+
+    def test_noerror_timeout_and_other_results(self) -> None:
+        self.assertIs(self.run_probe("ok")[1].dnssec_validating, False)
+        self.assertIsNone(self.run_probe("ok", ok=False)[1].dnssec_validating)
+        self.assertIsNone(self.run_probe("nxdomain")[1].dnssec_validating)
+
+    def test_caveat_only_when_not_validating(self) -> None:
+        for kind, expect in (("ok", True), ("servfail", False)):
+            measurements, state, _, profile = self.run_probe(kind)
+            result = dnsgauge.summarize_resolver(profile, measurements, state)
+            self.assertEqual("does not validate DNSSEC" in result.caveats, expect)
+            self.assertIn("dnssec_validating", dnsgauge.bench_rows([result])[0])
+
+    def test_skipped_by_flag_and_by_open_breaker(self) -> None:
+        profile = dnsgauge.ResolverProfile("x", "X", "UDP", "192.0.2.1")
+        for kwargs in ({"dnssec_check": False}, {"max_consecutive_failures": 1}):
+            calls, stats = [], {}
+
+            def query(profile, entry, label, *a, **k):
+                calls.append(entry.domain)
+                return make_measurement(profile.resolver_id, domain=entry.domain, transport_ok=False, semantic_kind="timeout")
+
+            with mock.patch.object(dnsgauge, "udp_query", side_effect=query):
+                dnsgauge.run_measurements([profile], self.workload, 2, 1.0, 1232, 0, 1, False, stats=stats, **kwargs)
+            self.assertNotIn("dnssec-failed.org", calls, kwargs)
+            self.assertIsNone(stats["x"].dnssec_validating)
+
+    def test_flag_parsing(self) -> None:
+        self.assertTrue(dnsgauge.parse_args([]).dnssec_check)
+        self.assertFalse(dnsgauge.parse_args(["--no-dnssec-check"]).dnssec_check)
+
+
+class DefaultWorkloadTests(unittest.TestCase):
+    def test_default_is_public_and_never_reads_history(self) -> None:
+        args = dnsgauge.parse_args([])
+        self.assertEqual(args.workload, "public")
+        with mock.patch.object(dnsgauge, "load_browser_domains") as browser:
+            _, meta = dnsgauge.build_workload(args.workload, None, [("A", 1)], 5, 1)
+        browser.assert_not_called()
+        self.assertEqual(meta["selected_source"], "public")
+
+    def test_auto_and_browser_stay_available(self) -> None:
+        for mode in ("auto", "browser"):
+            self.assertEqual(dnsgauge.parse_args(["--workload", mode]).workload, mode)

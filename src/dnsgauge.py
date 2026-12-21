@@ -29,11 +29,13 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from collections.abc import Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
 
 import httpx
@@ -67,6 +69,8 @@ DEFAULT_EDNS_PAYLOAD = 1232
 DEFAULT_DOMAINS_COUNT = 12
 DEFAULT_QTYPES = "A,AAAA,HTTPS"
 DEFAULT_PACE_MS = 40
+DEFAULT_WORKERS = 4
+DEFAULT_MAX_CONSECUTIVE_FAILURES = 5
 PROTOCOLS = ("UDP", "DoH", "DoT", "DoH3", "DoQ")
 ENCRYPTED_PROTOCOLS = ("DoH", "DoT", "DoH3", "DoQ")
 QUIC_PROTOCOLS = ("DoH3", "DoQ")  # need aioquic: pip install 'dnsgauge[quic]'
@@ -106,44 +110,47 @@ class ResolverProfile:
     source: str = "default"
     bootstrap_ms: float | None = None
     bootstrap_families: tuple[str, ...] = ()
+    policy: str = "unknown"  # unfiltered, malware, adblock or unknown; filtering resolvers may block names a baseline resolves
 
 
 DEFAULT_RESOLVERS: list[ResolverProfile] = [
-    ResolverProfile("cloudflare-udp-v4", "Cloudflare", "UDP", "1.1.1.1", "ipv4"),
-    ResolverProfile("cloudflare-udp-v6", "Cloudflare", "UDP", "2606:4700:4700::1111", "ipv6"),
-    ResolverProfile("cloudflare-doh", "Cloudflare", "DoH", "https://cloudflare-dns.com/dns-query"),
-    ResolverProfile("google-udp-v4", "Google", "UDP", "8.8.8.8", "ipv4"),
-    ResolverProfile("google-udp-v6", "Google", "UDP", "2001:4860:4860::8888", "ipv6"),
-    ResolverProfile("google-doh", "Google", "DoH", "https://dns.google/dns-query"),
-    ResolverProfile("quad9-udp-v4", "Quad9", "UDP", "9.9.9.9", "ipv4"),
-    ResolverProfile("quad9-udp-v6", "Quad9", "UDP", "2620:fe::fe", "ipv6"),
-    ResolverProfile("quad9-doh", "Quad9", "DoH", "https://dns.quad9.net/dns-query"),
-    ResolverProfile("adguard-udp-v4", "AdGuard", "UDP", "94.140.14.14", "ipv4"),
-    ResolverProfile("adguard-udp-v6", "AdGuard", "UDP", "2a10:50c0::ad1:ff", "ipv6"),
-    ResolverProfile("adguard-doh", "AdGuard", "DoH", "https://dns.adguard-dns.com/dns-query"),
-    ResolverProfile("opendns-udp-v4", "OpenDNS", "UDP", "208.67.222.222", "ipv4"),
-    ResolverProfile("opendns-udp-v6", "OpenDNS", "UDP", "2620:119:35::35", "ipv6"),
+    ResolverProfile("cloudflare-udp-v4", "Cloudflare", "UDP", "1.1.1.1", "ipv4", policy="unfiltered"),
+    ResolverProfile("cloudflare-udp-v6", "Cloudflare", "UDP", "2606:4700:4700::1111", "ipv6", policy="unfiltered"),
+    ResolverProfile("cloudflare-doh", "Cloudflare", "DoH", "https://cloudflare-dns.com/dns-query", policy="unfiltered"),
+    ResolverProfile("google-udp-v4", "Google", "UDP", "8.8.8.8", "ipv4", policy="unfiltered"),
+    ResolverProfile("google-udp-v6", "Google", "UDP", "2001:4860:4860::8888", "ipv6", policy="unfiltered"),
+    ResolverProfile("google-doh", "Google", "DoH", "https://dns.google/dns-query", policy="unfiltered"),
+    ResolverProfile("quad9-udp-v4", "Quad9", "UDP", "9.9.9.9", "ipv4", policy="malware"),
+    ResolverProfile("quad9-udp-v6", "Quad9", "UDP", "2620:fe::fe", "ipv6", policy="malware"),
+    ResolverProfile("quad9-doh", "Quad9", "DoH", "https://dns.quad9.net/dns-query", policy="malware"),
+    ResolverProfile("adguard-udp-v4", "AdGuard", "UDP", "94.140.14.14", "ipv4", policy="adblock"),
+    ResolverProfile("adguard-udp-v6", "AdGuard", "UDP", "2a10:50c0::ad1:ff", "ipv6", policy="adblock"),
+    ResolverProfile("adguard-doh", "AdGuard", "DoH", "https://dns.adguard-dns.com/dns-query", policy="adblock"),
+    ResolverProfile("opendns-udp-v4", "OpenDNS", "UDP", "208.67.222.222", "ipv4", policy="malware"),
+    ResolverProfile("opendns-udp-v6", "OpenDNS", "UDP", "2620:119:35::35", "ipv6", policy="malware"),
     # Anonymous NextDNS (no profile ID, so no filtering); add yours with --doh https://dns.nextdns.io/<id>.
-    ResolverProfile("nextdns-udp-v4", "NextDNS", "UDP", "45.90.28.0", "ipv4"),
-    ResolverProfile("nextdns-udp-v6", "NextDNS", "UDP", "2a07:a8c0::", "ipv6"),
-    ResolverProfile("nextdns-doh", "NextDNS", "DoH", "https://dns.nextdns.io/dns-query"),
+    ResolverProfile("nextdns-udp-v4", "NextDNS", "UDP", "45.90.28.0", "ipv4", policy="unfiltered"),
+    ResolverProfile("nextdns-udp-v6", "NextDNS", "UDP", "2a07:a8c0::", "ipv6", policy="unfiltered"),
+    ResolverProfile("nextdns-doh", "NextDNS", "DoH", "https://dns.nextdns.io/dns-query", policy="unfiltered"),
     # Encrypted transports, listed only where the provider serves them (checked 2026-12).
     # cloudflare-dns.com resolves to DoH-only front ends; DoT is served on 1.1.1.1.
-    ResolverProfile("cloudflare-dot", "Cloudflare", "DoT", "tls://one.one.one.one"),
-    ResolverProfile("google-dot", "Google", "DoT", "tls://dns.google"),
-    ResolverProfile("quad9-dot", "Quad9", "DoT", "tls://dns.quad9.net"),
-    ResolverProfile("adguard-dot", "AdGuard", "DoT", "tls://dns.adguard-dns.com"),
-    ResolverProfile("opendns-dot", "OpenDNS", "DoT", "tls://dns.opendns.com"),
-    ResolverProfile("nextdns-dot", "NextDNS", "DoT", "tls://dns.nextdns.io"),
-    ResolverProfile("cloudflare-doh3", "Cloudflare", "DoH3", "https://cloudflare-dns.com/dns-query"),
-    ResolverProfile("google-doh3", "Google", "DoH3", "https://dns.google/dns-query"),
-    ResolverProfile("quad9-doh3", "Quad9", "DoH3", "https://dns.quad9.net/dns-query"),
-    ResolverProfile("adguard-doh3", "AdGuard", "DoH3", "https://dns.adguard-dns.com/dns-query"),
-    ResolverProfile("nextdns-doh3", "NextDNS", "DoH3", "https://dns.nextdns.io/dns-query"),
-    ResolverProfile("quad9-doq", "Quad9", "DoQ", "quic://dns.quad9.net"),
-    ResolverProfile("adguard-doq", "AdGuard", "DoQ", "quic://dns.adguard-dns.com"),
-    ResolverProfile("nextdns-doq", "NextDNS", "DoQ", "quic://dns.nextdns.io"),
+    ResolverProfile("cloudflare-dot", "Cloudflare", "DoT", "tls://one.one.one.one", policy="unfiltered"),
+    ResolverProfile("google-dot", "Google", "DoT", "tls://dns.google", policy="unfiltered"),
+    ResolverProfile("quad9-dot", "Quad9", "DoT", "tls://dns.quad9.net", policy="malware"),
+    ResolverProfile("adguard-dot", "AdGuard", "DoT", "tls://dns.adguard-dns.com", policy="adblock"),
+    ResolverProfile("opendns-dot", "OpenDNS", "DoT", "tls://dns.opendns.com", policy="malware"),
+    ResolverProfile("nextdns-dot", "NextDNS", "DoT", "tls://dns.nextdns.io", policy="unfiltered"),
+    ResolverProfile("cloudflare-doh3", "Cloudflare", "DoH3", "https://cloudflare-dns.com/dns-query", policy="unfiltered"),
+    ResolverProfile("google-doh3", "Google", "DoH3", "https://dns.google/dns-query", policy="unfiltered"),
+    ResolverProfile("quad9-doh3", "Quad9", "DoH3", "https://dns.quad9.net/dns-query", policy="malware"),
+    ResolverProfile("adguard-doh3", "AdGuard", "DoH3", "https://dns.adguard-dns.com/dns-query", policy="adblock"),
+    ResolverProfile("nextdns-doh3", "NextDNS", "DoH3", "https://dns.nextdns.io/dns-query", policy="unfiltered"),
+    ResolverProfile("quad9-doq", "Quad9", "DoQ", "quic://dns.quad9.net", policy="malware"),
+    ResolverProfile("adguard-doq", "AdGuard", "DoQ", "quic://dns.adguard-dns.com", policy="adblock"),
+    ResolverProfile("nextdns-doq", "NextDNS", "DoQ", "quic://dns.nextdns.io", policy="unfiltered"),
 ]
+
+FILTERING_POLICIES = {"malware", "adblock"}
 
 DEFAULT_BASELINE_IDS = ("current", "cloudflare-udp-v4", "google-udp-v4")
 
@@ -200,6 +207,8 @@ class Measurement:
     correctness: str = "unchecked"
     baseline_kind: str = ""
     bootstrap_ms: float | None = None
+    reconnected: bool = False  # the kept-open session had dropped and was reopened for this query
+    policy: str = "unknown"
 
 
 @dataclass
@@ -221,6 +230,15 @@ class AggregateMetrics:
     tcpfb_pct: float
     http_err_pct: float
     parse_err_pct: float
+    filtered_pct: float = 0.0  # blocked or NXDOMAIN answers from a filtering resolver where a baseline resolved the name
+
+
+@dataclass
+class ResolverStats:
+    setup_ms: float | None = None  # priming query, handshake included; encrypted transports only
+    reconnects: int = 0
+    circuit_failures: int = 0  # consecutive failures that opened the circuit breaker; 0 = closed
+    dnssec_validating: bool | None = None  # True: SERVFAIL on dnssec-failed.org; None: not probed or inconclusive
 
 
 @dataclass
@@ -232,6 +250,7 @@ class ResolverResult:
     score: float
     reasons: list[str]
     caveats: list[str]
+    stats: ResolverStats = field(default_factory=ResolverStats)
 
 
 @dataclass
@@ -922,14 +941,9 @@ def apply_bootstrap_measurements(
         if family_mode in {"ipv4", "ipv6"} and profile.protocol in {"DoT", "DoH3", "DoQ"}:
             family = family_mode  # open_session dials only this family
         updated.append(
-            ResolverProfile(
-                resolver_id=profile.resolver_id,
-                provider=profile.provider,
-                protocol=profile.protocol,
-                endpoint=profile.endpoint,
+            replace(
+                profile,
                 family=family,
-                is_current=profile.is_current,
-                source=profile.source,
                 bootstrap_ms=bootstrap_ms if bootstrap_mode in {"measure", "separate"} else None,
                 bootstrap_families=families,
             )
@@ -952,13 +966,28 @@ def make_dns_query(domain: str, qtype_int: int, edns_payload: int) -> dns.messag
     return message
 
 
+SVCB_STABLE_PARAMS = ("MANDATORY", "ALPN", "NO_DEFAULT_ALPN", "PORT")
+
+
+def _rdata_text(rdtype: int, item: Any) -> str:
+    """HTTPS/SVCB hints and ECH vary with CDN geography, so only the stable parts are compared."""
+    if rdtype not in (dns.rdatatype.HTTPS, dns.rdatatype.SVCB):
+        return item.to_text()
+    params = " ".join(
+        f"{key.name}={'' if value is None else value.to_text()}"
+        for key, value in sorted(item.params.items(), key=lambda pair: pair[0].name)
+        if key.name in SVCB_STABLE_PARAMS
+    )
+    return f"{item.priority} {item.target} {params}".strip()
+
+
 def fingerprint_response(message: dns.message.Message) -> tuple[str, int]:
     records: list[str] = []
     count = 0
     for rrset in message.answer:
         for item in rrset:
             count += 1
-            records.append(f"{dns.rdatatype.to_text(rrset.rdtype)}:{item.to_text()}")
+            records.append(f"{dns.rdatatype.to_text(rrset.rdtype)}:{_rdata_text(rrset.rdtype, item)}")
     records.sort()
     return "|".join(records), count
 
@@ -986,6 +1015,7 @@ def _measurement(profile: ResolverProfile, entry: WorkloadEntry, qtype_label: st
         pass_label="cold" if pass_index == 1 else "warm",
         expectation=entry.expectation,
         bootstrap_ms=profile.bootstrap_ms,
+        policy=profile.policy,
         **fields,
     )
 
@@ -1150,16 +1180,22 @@ def session_query(
     edns_payload: int,
     sessions: dict[str, Any],
     pass_index: int,
+    time_connect: bool = False,
 ) -> Measurement:
+    """Latency covers only the attempt that succeeds; time_connect adds opening the session (the priming query)."""
     query = make_dns_query(entry.domain, qtype_int, edns_payload)
     make = functools.partial(_measurement, profile, entry, qtype_label, pass_index)
     http_version = "HTTP/3" if profile.protocol == "DoH3" else ""
-    start = time.perf_counter()
     for attempt in range(2):
         reused = profile.resolver_id in sessions
+        if attempt:
+            make = functools.partial(make, reconnected=True)
         try:
+            start = time.perf_counter()
             if not reused:
                 sessions[profile.resolver_id] = open_session(profile, timeout)
+                if not time_connect:
+                    start = time.perf_counter()
             session = sessions[profile.resolver_id]
             if profile.protocol == "DoT":
                 response = dns.query.tls(query, session.getpeername()[0], timeout=timeout, sock=session)
@@ -1206,6 +1242,20 @@ def print_status(line: str) -> None:
     sys.stderr.flush()
 
 
+def resolver_tasks(
+    resolver_id: str, workload: list[WorkloadEntry], passes: int, seed: int | None
+) -> list[tuple[int, WorkloadEntry, tuple[str, int]]]:
+    """One resolver's queries: pass by pass, each pass in its own order."""
+    # Per-resolver order, so one provider's transports do not warm each other's cache by sweeping in step.
+    rng = random.Random(None if seed is None else f"{seed}:{resolver_id}")
+    tasks: list[tuple[int, WorkloadEntry, tuple[str, int]]] = []
+    for pass_index in range(1, max(1, passes) + 1):
+        batch = [(pass_index, entry, qtype) for entry in workload for qtype in entry.qtypes]
+        rng.shuffle(batch)
+        tasks.extend(batch)
+    return tasks
+
+
 def run_measurements(
     resolvers: list[ResolverProfile],
     workload: list[WorkloadEntry],
@@ -1214,67 +1264,106 @@ def run_measurements(
     edns_payload: int,
     pace_ms: int,
     seed: int | None,
-    bootstrap_mode: str,
     show_progress: bool,
     family_mode: str = "auto",
+    workers: int = DEFAULT_WORKERS,
+    max_consecutive_failures: int = DEFAULT_MAX_CONSECUTIVE_FAILURES,
+    stats: dict[str, ResolverStats] | None = None,
+    dnssec_check: bool = True,
 ) -> list[Measurement]:
-    rng = random.Random(seed)
-    all_tasks: list[tuple[int, ResolverProfile, WorkloadEntry, tuple[str, int]]] = []
-    for pass_index in range(1, max(1, passes) + 1):
-        pass_tasks: list[tuple[int, ResolverProfile, WorkloadEntry, tuple[str, int]]] = []
-        for entry in workload:
-            for qtype in entry.qtypes:
-                shuffled_resolvers = resolvers[:]
-                rng.shuffle(shuffled_resolvers)
-                for resolver in shuffled_resolvers:
-                    pass_tasks.append((pass_index, resolver, entry, qtype))
-        rng.shuffle(pass_tasks)
-        all_tasks.extend(pass_tasks)
+    """Run resolvers in parallel, each one's queries in sequence; results keep resolver then task order.
 
-    total = len(all_tasks)
+    stats, when given, is filled with each resolver's setup time, reconnects and circuit breaker state.
+    """
+    stats = {} if stats is None else stats
+    plans = [(resolver, resolver_tasks(resolver.resolver_id, workload, passes, seed)) for resolver in resolvers]
+    total = sum(len(tasks) for _, tasks in plans)
+    parallel = max(1, min(workers, len(plans)))
     done = 0
     ema_ms: float | None = None
-    measurements: list[Measurement] = []
-    bootstrap_included: set[str] = set()
+    lock = threading.Lock()
+    stop = threading.Event()
     source_address = {"ipv4": "0.0.0.0", "ipv6": "::"}.get(family_mode)
     if source_address:
         # Binding the source address makes connects to the other family fail.
         doh_client = httpx.Client(transport=httpx.HTTPTransport(http2=True, verify=True, local_address=source_address))
     else:
         doh_client = httpx.Client(http2=True, verify=True)
-    sessions: dict[str, Any] = {}
-    try:
-        for pass_index, resolver, entry, qtype in all_tasks:
+
+    def advance(count: int, sample_ms: float | None = None) -> None:
+        nonlocal done, ema_ms
+        with lock:
+            done += count
+            if sample_ms is not None:
+                ema_ms = sample_ms if ema_ms is None else (0.2 * sample_ms) + (0.8 * ema_ms)
+            if show_progress:
+                eta_s = (((ema_ms or 0.0) + pace_ms) / 1000.0) * (total - done) / parallel
+                print_status(progress_line(done, total, ema_ms or 0.0, eta_s))
+
+    def run_resolver(resolver: ResolverProfile, tasks: list[tuple[int, WorkloadEntry, tuple[str, int]]]) -> list[Measurement]:
+        sessions: dict[str, Any] = {}  # owned by this thread
+        state = stats[resolver.resolver_id] = ResolverStats()
+        measurements: list[Measurement] = []
+        failures = 0
+
+        def query(pass_index: int, entry: WorkloadEntry, qtype: tuple[str, int], priming: bool = False) -> Measurement:
             label, value = qtype
             if resolver.protocol == "UDP":
-                measurement = udp_query(resolver, entry, label, value, timeout, edns_payload, pass_index)
-            else:
-                if resolver.protocol == "DoH":
-                    measurement = doh_query(resolver, entry, label, value, timeout, edns_payload, doh_client, pass_index)
-                else:
-                    measurement = session_query(resolver, entry, label, value, timeout, edns_payload, sessions, pass_index)
-                if (
-                    bootstrap_mode == "measure"
-                    and resolver.bootstrap_ms is not None
-                    and resolver.resolver_id not in bootstrap_included
-                    and measurement.latency_ms is not None
-                ):
-                    measurement.latency_ms += resolver.bootstrap_ms
-                    bootstrap_included.add(resolver.resolver_id)
-            measurements.append(measurement)
-            done += 1
-            sample_ms = measurement.latency_ms if measurement.latency_ms is not None else timeout * 1000.0
-            ema_ms = sample_ms if ema_ms is None else (0.2 * sample_ms) + (0.8 * ema_ms)
-            remaining = total - done
-            eta_s = ((ema_ms + pace_ms) / 1000.0) * remaining
-            if show_progress:
-                print_status(progress_line(done, total, ema_ms or 0.0, eta_s))
+                return udp_query(resolver, entry, label, value, timeout, edns_payload, pass_index)
+            if resolver.protocol == "DoH":
+                return doh_query(resolver, entry, label, value, timeout, edns_payload, doh_client, pass_index)
+            return session_query(resolver, entry, label, value, timeout, edns_payload, sessions, pass_index, time_connect=priming)
+
+        def pace() -> None:
             if pace_ms > 0:
                 time.sleep(pace_ms / 1000.0)
+
+        try:
+            if resolver.protocol in ENCRYPTED_PROTOCOLS and tasks and not stop.is_set():
+                # Pays for the handshake up front; not a measurement.
+                priming = query(0, WorkloadEntry(".", [], "positive", "setup"), ("NS", int(dns.rdatatype.NS)), priming=True)
+                state.setup_ms = priming.latency_ms if priming.transport_ok else None
+                pace()
+            for index, task in enumerate(tasks):
+                if stop.is_set():
+                    break
+                measurement = query(*task)
+                measurements.append(measurement)
+                state.reconnects += measurement.reconnected
+                advance(1, measurement.latency_ms if measurement.latency_ms is not None else timeout * 1000.0)
+                pace()
+                failures = 0 if measurement.transport_ok else failures + 1
+                if max_consecutive_failures and failures >= max_consecutive_failures and index + 1 < len(tasks):
+                    state.circuit_failures = failures
+                    skipped = [
+                        _measurement(
+                            resolver, entry, qtype[0], pass_index, latency_ms=None, transport_ok=False, semantic_kind="skipped", resp_bytes=0
+                        )
+                        for pass_index, entry, qtype in tasks[index + 1 :]
+                    ]
+                    measurements.extend(skipped)
+                    advance(len(skipped))
+                    break
+            if dnssec_check and not state.circuit_failures and not stop.is_set():
+                # dnssec-failed.org is signed wrongly on purpose: only a validating resolver answers SERVFAIL. Not a measurement.
+                probe = query(0, WorkloadEntry("dnssec-failed.org", [], "positive", "dnssec"), ("A", int(dns.rdatatype.A)))
+                if probe.transport_ok:
+                    state.dnssec_validating = {"servfail": True, "ok": False}.get(probe.semantic_kind)
+        finally:
+            for session in sessions.values():
+                close_session(session)
+        return measurements
+
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            try:
+                futures = [pool.submit(run_resolver, *plan) for plan in plans]
+                measurements = [measurement for future in futures for measurement in future.result()]
+            except BaseException:
+                stop.set()  # Ctrl-C: the pool waits for its threads, so tell them to quit
+                raise
     finally:
         doh_client.close()
-        for session in sessions.values():
-            close_session(session)
     if show_progress and total:
         sys.stderr.write("\n")
     return measurements
@@ -1310,6 +1399,24 @@ def choose_baseline_ids(
     return unique
 
 
+CGNAT = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _addresses(fingerprint: str, qtype: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    prefix = qtype + ":"
+    addresses = []
+    for record in fingerprint.split("|"):
+        try:
+            addresses.append(ipaddress.ip_address(record[len(prefix):])) if record.startswith(prefix) else None
+        except ValueError:
+            pass
+    return addresses
+
+
+def _is_sinkhole_address(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return ip.is_unspecified or ip.is_loopback or ip.is_private or ip.is_link_local or (ip.version == 4 and ip in CGNAT)
+
+
 def apply_correctness_validation(
     measurements: list[Measurement],
     baseline_ids: list[str],
@@ -1324,6 +1431,10 @@ def apply_correctness_validation(
         baseline_kind = ""
         baseline_fingerprints = {m.answer_fingerprint for m in baselines if m.answer_fingerprint}
         positive_baseline_answers = max((m.answer_count for m in baselines), default=0)
+        # Private answers only count as a sinkhole when a baseline returned a public address: internal names resolve privately.
+        baseline_public = key[2] in {"A", "AAAA"} and any(
+            ip.is_global for m in baselines for ip in _addresses(m.answer_fingerprint, key[2])
+        )
         if baselines:
             counts: dict[str, int] = {}
             for item in baselines:
@@ -1355,6 +1466,8 @@ def apply_correctness_validation(
                     measurement.correctness = "mismatch"
                 elif positive_baseline_answers and measurement.answer_count == 0:
                     measurement.correctness = "empty_answer"
+                elif baseline_public and (addrs := _addresses(measurement.answer_fingerprint, measurement.qtype)) and all(map(_is_sinkhole_address, addrs)):
+                    measurement.correctness = "blocked"
                 elif measurement.qtype in {"HTTPS", "SVCB"} and baseline_fingerprints and measurement.answer_fingerprint not in baseline_fingerprints:
                     measurement.correctness = "content_mismatch"
                 else:
@@ -1376,7 +1489,10 @@ def aggregate_metrics(measurements: list[Measurement]) -> AggregateMetrics:
     transport_success_pct = sum(1 for m in measurements if m.transport_ok) / n * 100.0
     semantic_success_pct = sum(1 for m in measurements if m.semantic_kind in {"ok", "nxdomain"}) / n * 100.0
     correctness_pct = sum(1 for m in measurements if m.correctness == "match") / n * 100.0
-    suspicious_pct = sum(1 for m in measurements if m.correctness in {"rewritten_nxdomain", "content_mismatch", "mismatch"}) / n * 100.0
+    # A filtering resolver (malware, adblock) answering blocked or NXDOMAIN for a name a baseline resolved is not "suspicious".
+    filtered = [m for m in measurements if m.policy in FILTERING_POLICIES and (m.correctness == "blocked" or (m.correctness == "mismatch" and m.semantic_kind == "nxdomain"))]
+    filtered_pct = len(filtered) / n * 100.0
+    suspicious_pct = (sum(1 for m in measurements if m.correctness in {"rewritten_nxdomain", "content_mismatch", "mismatch", "blocked"}) - len(filtered)) / n * 100.0
     timeout_pct = sum(1 for m in measurements if m.semantic_kind == "timeout") / n * 100.0
     nx_rewrite_pct = sum(1 for m in measurements if m.correctness == "rewritten_nxdomain") / n * 100.0
     empty_answer_pct = sum(1 for m in measurements if m.correctness == "empty_answer") / n * 100.0
@@ -1405,6 +1521,7 @@ def aggregate_metrics(measurements: list[Measurement]) -> AggregateMetrics:
         tcpfb_pct=tcpfb_pct,
         http_err_pct=http_err_pct,
         parse_err_pct=parse_err_pct,
+        filtered_pct=filtered_pct,
     )
 
 
@@ -1437,13 +1554,18 @@ def compute_score(metrics: AggregateMetrics) -> float:
     )
 
 
-def summarize_resolver(profile: ResolverProfile, measurements: list[Measurement]) -> ResolverResult:
+def summarize_resolver(profile: ResolverProfile, measurements: list[Measurement], stats: ResolverStats | None = None) -> ResolverResult:
+    stats = stats or ResolverStats()
     overall = aggregate_metrics(measurements)
     cold = aggregate_metrics([m for m in measurements if m.pass_index == 1])
     warm = aggregate_metrics([m for m in measurements if m.pass_index > 1])
     score = compute_score(overall)
     reasons: list[str] = []
     caveats: list[str] = []
+    if stats.circuit_failures:
+        caveats.append(f"stopped after {stats.circuit_failures} consecutive failures")
+    if stats.dnssec_validating is False:
+        caveats.append("does not validate DNSSEC")
     if overall.correctness_pct >= 99.0:
         reasons.append("very high correctness")
     elif overall.correctness_pct >= 95.0:
@@ -1454,21 +1576,25 @@ def summarize_resolver(profile: ResolverProfile, measurements: list[Measurement]
         reasons.append(f"p95 {overall.p95_ms:.0f}ms")
     if overall.nx_rewrite_pct > 0:
         caveats.append(f"rewrites NXDOMAIN on {overall.nx_rewrite_pct:.0f}% of tests")
-    if overall.suspicious_pct > 0 and not caveats:
+    if overall.filtered_pct > 0:
+        caveats.append(f"blocked {overall.filtered_pct:.0f}% of queries ({profile.policy} policy)")
+    if overall.suspicious_pct > 0 and not overall.nx_rewrite_pct:
         caveats.append(f"{overall.suspicious_pct:.0f}% suspicious answers")
     if overall.timeout_pct > 0:
         caveats.append(f"{overall.timeout_pct:.0f}% timeouts")
     if profile.bootstrap_ms is not None:
         caveats.append(f"{profile.protocol} bootstrap {profile.bootstrap_ms:.0f}ms measured separately")
-    return ResolverResult(profile, overall, cold, warm, score, reasons[:3], caveats[:3])
+    return ResolverResult(profile, overall, cold, warm, score, reasons[:3], caveats[:3], stats)
 
 
-def build_results(resolvers: list[ResolverProfile], measurements: list[Measurement]) -> list[ResolverResult]:
+def build_results(
+    resolvers: list[ResolverProfile], measurements: list[Measurement], stats: dict[str, ResolverStats] | None = None
+) -> list[ResolverResult]:
     by_resolver: dict[str, list[Measurement]] = {}
     resolver_by_id = {resolver.resolver_id: resolver for resolver in resolvers}
     for measurement in measurements:
         by_resolver.setdefault(measurement.resolver_id, []).append(measurement)
-    results = [summarize_resolver(resolver_by_id[resolver_id], items) for resolver_id, items in by_resolver.items()]
+    results = [summarize_resolver(resolver_by_id[resolver_id], items, (stats or {}).get(resolver_id)) for resolver_id, items in by_resolver.items()]
     results.sort(key=lambda item: item.score, reverse=True)
     return results
 
@@ -1609,6 +1735,13 @@ def bench_rows(results: list[ResolverResult]) -> list[dict[str, Any]]:
                 "warm": asdict(result.warm),
                 "reasons": result.reasons,
                 "caveats": result.caveats,
+                "bootstrap_ms": result.profile.bootstrap_ms,
+                "setup_ms": result.stats.setup_ms,
+                "reconnects": result.stats.reconnects,
+                "circuit_open": bool(result.stats.circuit_failures),
+                "policy": result.profile.policy,
+                "filtered_pct": result.overall.filtered_pct,
+                "dnssec_validating": result.stats.dnssec_validating,
             }
         )
     return output
@@ -1692,12 +1825,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         subparser.add_argument("--protocols", type=protocols_arg, default=list(PROTOCOLS), help="Comma-separated transports to test: udp,doh,dot,doh3,doq. DoH3 and DoQ need aioquic.")
         subparser.add_argument("--domains", type=positive_int, default=DEFAULT_DOMAINS_COUNT, help="Approximate number of positive domains to include.")
         subparser.add_argument("--seed", type=int, default=None, help="Random seed.")
-        subparser.add_argument("--workload", choices=["auto", "browser", "system", "public", "file"], default="auto", help="Workload source.")
+        subparser.add_argument("--workload", choices=["auto", "browser", "system", "public", "file"], default="public", help="Workload source (default public). auto and browser read local browser history and send those hostnames to every tested resolver.")
         subparser.add_argument("--domains-file", type=str, default=None, help="Read exact workload domains from a file.")
         subparser.add_argument("--family", choices=["auto", "ipv4", "ipv6", "both"], default="auto", help="Filter families when possible.")
-        subparser.add_argument("--bootstrap-mode", choices=["measure", "separate", "skip"], default="separate", help="Hostname bootstrap handling for DoH, DoT, DoH3 and DoQ.")
+        subparser.add_argument("--bootstrap-mode", choices=["measure", "separate", "skip"], default="separate", help="Hostname bootstrap timing for DoH, DoT, DoH3 and DoQ: skip it, or report it separately (measure is the same as separate).")
         subparser.add_argument("--correctness-baseline", action="append", default=[], help="Resolver id or provider name to use as correctness baseline. Repeatable.")
-        subparser.add_argument("--pace-ms", type=non_negative_int, default=DEFAULT_PACE_MS, help="Delay between queries to avoid overloading resolvers.")
+        subparser.add_argument("--pace-ms", type=non_negative_int, default=DEFAULT_PACE_MS, help="Delay between queries to the same resolver, to avoid overloading it.")
+        subparser.add_argument("--workers", type=positive_int, default=DEFAULT_WORKERS, help="Resolvers benchmarked in parallel; 1 is sequential.")
+        subparser.add_argument("--max-consecutive-failures", type=non_negative_int, default=DEFAULT_MAX_CONSECUTIVE_FAILURES, help="Stop querying a resolver after this many transport failures in a row; 0 disables.")
+        subparser.add_argument("--no-dnssec-check", dest="dnssec_check", action="store_false", help="Skip the per-resolver DNSSEC validation probe (one query for dnssec-failed.org).")
         subparser.add_argument("--format", choices=["table", "json"], default="table", help="Output format.")
         subparser.add_argument("--include-current", dest="include_current", action="store_true", default=True, help="Include current system resolver(s).")
         subparser.add_argument("--no-current", dest="include_current", action="store_false", help="Do not include current system resolver(s).")
@@ -1738,6 +1874,7 @@ def run_bench_or_recommend(args: argparse.Namespace) -> int:
         print("No resolvers available for the requested configuration.", file=sys.stderr)
         return 1
 
+    stats: dict[str, ResolverStats] = {}
     measurements = run_measurements(
         resolvers=resolvers,
         workload=workload,
@@ -1746,13 +1883,16 @@ def run_bench_or_recommend(args: argparse.Namespace) -> int:
         edns_payload=args.edns_payload,
         pace_ms=max(0, args.pace_ms),
         seed=args.seed,
-        bootstrap_mode=args.bootstrap_mode,
         show_progress=args.format == "table" and sys.stderr.isatty(),
         family_mode=args.family,
+        workers=args.workers,
+        max_consecutive_failures=args.max_consecutive_failures,
+        stats=stats,
+        dnssec_check=args.dnssec_check,
     )
     baseline_ids = choose_baseline_ids(args.correctness_baseline, resolvers)
     apply_correctness_validation(measurements, baseline_ids)
-    results = build_results(resolvers, measurements)
+    results = build_results(resolvers, measurements, stats)
 
     if args.format == "json":
         target_os = detect_target_os(getattr(args, "target_os", None))
