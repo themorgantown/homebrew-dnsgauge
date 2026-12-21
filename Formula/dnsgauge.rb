@@ -3,8 +3,8 @@ class Dnsgauge < Formula
 
   desc "Client-oriented DNS resolver evaluator with correctness-aware scoring"
   homepage "https://github.com/themorgantown/homebrew-dnsgauge"
-  url "https://github.com/themorgantown/homebrew-dnsgauge/archive/refs/tags/v1.3.0.tar.gz"
-  sha256 "cabfd058ff0f2e18503f255c2dddda3fa9a9815cf4b5c198c493db5325cad055"
+  url "https://github.com/themorgantown/homebrew-dnsgauge/archive/refs/tags/v1.5.0.tar.gz"
+  sha256 "fd3a4d41015f0c80095a9e684131f4bc69ab369715265e0d45de00e651511464"
   license "MIT"
 
   depends_on "python@3.15"
