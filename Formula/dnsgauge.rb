@@ -1,13 +1,13 @@
 class Dnsgauge < Formula
   include Language::Python::Virtualenv
 
-  desc "DNS response testing tool (UDP, DoH, DoT) with live status and ETA"
+  desc "Client-oriented DNS resolver evaluator with correctness-aware scoring"
   homepage "https://github.com/themorgantown/homebrew-dnsgauge"
   url "https://github.com/themorgantown/homebrew-dnsgauge/archive/refs/tags/v1.3.0.tar.gz"
   sha256 "cabfd058ff0f2e18503f255c2dddda3fa9a9815cf4b5c198c493db5325cad055"
   license "MIT"
 
-  depends_on "python@3.11"
+  depends_on "python@3.15"
 
   resource "anyio" do
     url "https://files.pythonhosted.org/packages/96/f0/5eb65b2bb0d09ac6776f2eb54adee6abe8228ea05b20a5ad0e4945de8aac/anyio-4.12.1.tar.gz"

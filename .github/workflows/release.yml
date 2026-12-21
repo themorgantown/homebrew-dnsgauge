@@ -9,8 +9,31 @@ permissions:
   contents: write
 
 jobs:
+  check-version:
+    name: Check Tag Matches Version
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Compare tag with pyproject.toml
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          import tomllib
+
+          tag = os.environ["GITHUB_REF_NAME"].removeprefix("v").split("-", 1)[0]
+          with open("pyproject.toml", "rb") as fh:
+              version = tomllib.load(fh)["project"]["version"]
+          if tag != version:
+              sys.exit(f"Tag version {tag} does not match pyproject.toml version {version}")
+          PY
+
   validate:
     name: Validate Release Tag
+    needs: check-version
     uses: ./.github/workflows/ci.yml
 
   publish:

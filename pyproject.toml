@@ -23,7 +23,8 @@ quic = [
     "dnspython[doq]>=2.8.0",
 ]
 dev = [
-    "pytest>=8.0.0",
+    "ruff>=0.8.0",
+    "mypy>=1.10.0",
 ]
 
 [project.scripts]
@@ -31,8 +32,21 @@ dnsgauge = "dnsgauge:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
-py-modules = ["dnsgauge"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
 
 [project.urls]
 Homepage = "https://github.com/themorgantown/homebrew-dnsgauge"
 Issues = "https://github.com/themorgantown/homebrew-dnsgauge/issues"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true

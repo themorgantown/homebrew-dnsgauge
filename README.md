@@ -256,16 +256,29 @@ Browser-history workload mode reads history locally:
 
 ## Development
 
+Code lives in the `src/dnsgauge/` package (`models`, `system`, `workload`, `transports`, `runner`, `scoring`, `render`, `cli`); tests are in `tests/`.
+
+```bash
+uv pip install -e '.[quic,dev]'
+```
+
 ### Tests
 ```bash
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
+### Lint
+```bash
+ruff check src tests
+ruff format --check src tests
+mypy src
+```
+
 ### Basic Smoke Runs
 ```bash
-python3 -m src.dnsgauge inspect
-python3 -m src.dnsgauge recommend --domains 2 --passes 1
-python3 -m src.dnsgauge bench --format json --domains 1 --passes 1
+python3 -m dnsgauge inspect
+python3 -m dnsgauge recommend --domains 2 --passes 1
+python3 -m dnsgauge bench --format json --domains 1 --passes 1
 ```
 
 ### Releasing
