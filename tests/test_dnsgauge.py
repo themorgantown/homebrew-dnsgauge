@@ -17,6 +17,15 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import dnsgauge  # noqa: E402
 
+REAL_HAS_IPV6_ROUTE = dnsgauge.has_ipv6_route
+
+
+def setUpModule() -> None:
+    # Resolver selection must not depend on the test machine's network.
+    patcher = mock.patch.object(dnsgauge, "has_ipv6_route", return_value=False)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
 
 class ParserTests(unittest.TestCase):
     def test_parse_resolvectl_status(self) -> None:
@@ -450,11 +459,39 @@ class SessionQueryTests(unittest.TestCase):
         profile = dnsgauge.ResolverProfile("x-doq", "X", "DoQ", "quic://dns.example", family="ipv4")
         infos = [(2, 1, 6, "", ("192.0.2.1", 853)), (2, 1, 6, "", ("192.0.2.2", 853))]
         manager = mock.Mock()
-        manager.connect.side_effect = [OSError("unreachable"), "conn"]
+        conn = mock.Mock()
+        manager.connect.return_value = conn
         with mock.patch("socket.getaddrinfo", return_value=infos) as gai, mock.patch("dns.quic.SyncQuicManager", return_value=manager, create=True):
             session = dnsgauge.open_session(profile, 1.0)
         self.assertEqual(gai.call_args.args[2], dnsgauge.socket.AF_INET)
-        self.assertEqual(session, ("conn", "192.0.2.2"))
+        self.assertEqual(session, (conn, "192.0.2.1"))
+
+    def test_open_session_bounds_quic_handshakes_when_all_addresses_dead(self) -> None:
+        profile = dnsgauge.ResolverProfile("x-doq", "X", "DoQ", "quic://dns.example")
+        hosts = ("192.0.2.1", "192.0.2.2", "2001:db8::1", "2001:db8::2")
+        infos = [(2, 2, 17, "", (host, 853)) for host in hosts]
+        dead = mock.Mock()
+        dead.make_stream.side_effect = dns.exception.Timeout
+        manager = mock.Mock()
+        manager.connect.return_value = dead
+        with mock.patch("socket.getaddrinfo", return_value=infos), mock.patch("dns.quic.SyncQuicManager", return_value=manager, create=True):
+            with self.assertRaises(dns.exception.Timeout):
+                dnsgauge.open_session(profile, 2.0)
+        self.assertEqual([c.args[0] for c in manager.connect.call_args_list], ["192.0.2.1", "2001:db8::1"])
+        self.assertEqual([c.args[0] for c in dead.make_stream.call_args_list], [1.0, 1.0])
+
+    def test_open_session_falls_back_when_quic_handshake_fails(self) -> None:
+        profile = dnsgauge.ResolverProfile("x-doq", "X", "DoQ", "quic://dns.example")
+        infos = [(2, 2, 17, "", ("192.0.2.1", 853)), (30, 2, 17, "", ("2001:db8::1", 853, 0, 0))]
+        dead, live = mock.Mock(), mock.Mock()
+        dead.make_stream.side_effect = dns.exception.Timeout
+        manager = mock.Mock()
+        manager.connect.side_effect = [dead, live]
+        with mock.patch("socket.getaddrinfo", return_value=infos) as gai, mock.patch("dns.quic.SyncQuicManager", return_value=manager, create=True):
+            session = dnsgauge.open_session(profile, 1.0)
+        self.assertEqual(session, (live, "2001:db8::1"))
+        dead.close.assert_called_once()
+        self.assertEqual(gai.call_args.args[3], dnsgauge.socket.SOCK_DGRAM)
 
     def test_close_session_closes_quic_connection(self) -> None:
         conn = mock.Mock()
@@ -629,12 +666,73 @@ class RecommendTests(unittest.TestCase):
         self.assertEqual((empty.winner, empty.confidence), (None, "low"))
         cases = [
             ("low correctness", [fake_result("a", 90, 94.9), fake_result("b", 50, 99)], "low"),
-            ("gap 8", [fake_result("a", 90, 99), fake_result("b", 82, 99)], "high"),
-            ("gap 7.9", [fake_result("a", 90, 99), fake_result("b", 82.1, 99)], "medium"),
+            ("gap 4", [fake_result("a", 90, 99), fake_result("b", 86, 99)], "high"),
+            ("gap 3.9", [fake_result("a", 90, 99), fake_result("b", 86.1, 99)], "medium"),
         ]
         for name, results, expected in cases:
             with self.subTest(name):
                 self.assertEqual(dnsgauge.recommend_resolver(results, "linux").confidence, expected)
+
+
+def scored_result(resolver_id: str, p50: float, p95: float, p99: float, jitter: float = 3.0) -> "dnsgauge.ResolverResult":
+    m = dnsgauge.aggregate_metrics([make_measurement()])
+    m.transport_success_pct = m.semantic_success_pct = m.correctness_pct = 100.0
+    m.suspicious_pct = m.empty_answer_pct = 0.0
+    m.p50_ms, m.p95_ms, m.p99_ms, m.jitter_ms = p50, p95, p99, jitter
+    profile = dnsgauge.ResolverProfile(resolver_id, "P", "UDP", "192.0.2.1", "ipv4")
+    return dnsgauge.ResolverResult(profile, m, m, m, dnsgauge.compute_score(m), [], [])
+
+
+class ScoringTests(unittest.TestCase):
+    def test_perfect_resolver_scores_exactly_100(self) -> None:
+        self.assertEqual(scored_result("a", 0.0, 0.0, 0.0, 0.0).score, 100.0)
+        self.assertLessEqual(scored_result("b", 1.0, 2.0, 3.0, 0.5).score, 100.0)
+
+    def test_three_times_faster_is_high_confidence(self) -> None:
+        results = [scored_result("fast", 20, 40, 60), scored_result("slow", 60, 120, 180)]
+        self.assertEqual(dnsgauge.recommend_resolver(results, "linux").confidence, "high")
+
+    def test_near_equal_is_medium_confidence(self) -> None:
+        results = [scored_result("a", 20, 40, 60), scored_result("b", 22, 44, 66)]
+        self.assertEqual(dnsgauge.recommend_resolver(results, "linux").confidence, "medium")
+
+
+class BootstrapTests(unittest.TestCase):
+    def patch_resolver(self, resolve):
+        patcher = mock.patch.object(dnsgauge.dns.resolver, "Resolver")
+        resolver = patcher.start()
+        self.addCleanup(patcher.stop)
+        resolver.return_value.resolve.side_effect = resolve
+        return resolver.return_value.resolve
+
+    def test_failed_a_lookup_still_queries_aaaa(self) -> None:
+        def resolve(host, rdtype):
+            if rdtype == "A":
+                raise dnsgauge.dns.resolver.NoAnswer()
+            return ["2001:db8::1"]
+
+        self.patch_resolver(resolve)
+        profile = dnsgauge.ResolverProfile("x-dot", "X", "DoT", "tls://dns.example")
+        self.assertEqual(dnsgauge.measure_doh_bootstrap(profile, "auto")[1], ("ipv6",))
+
+    def test_ip_literal_skips_lookup(self) -> None:
+        resolve = self.patch_resolver(AssertionError("no lookup expected"))
+        for endpoint, family in (("https://192.0.2.1/dns-query", "ipv4"), ("tls://[2001:db8::1]", "ipv6")):
+            with self.subTest(endpoint):
+                profile = dnsgauge.ResolverProfile("x", "X", "DoH", endpoint)
+                self.assertEqual(dnsgauge.measure_doh_bootstrap(profile, "auto"), (None, (family,)))
+        resolve.assert_not_called()
+
+    def test_shared_hostname_is_looked_up_once(self) -> None:
+        resolve = self.patch_resolver(lambda host, rdtype: ["192.0.2.1"])
+        profiles = [
+            dnsgauge.ResolverProfile("x-doh", "X", "DoH", "https://dns.example/dns-query"),
+            dnsgauge.ResolverProfile("x-dot", "X", "DoT", "tls://dns.example"),
+        ]
+        doh, dot = dnsgauge.apply_bootstrap_measurements(profiles, "separate", "auto")
+        self.assertEqual(resolve.call_count, 2)  # one A, one AAAA
+        self.assertEqual((doh.bootstrap_ms, doh.bootstrap_families), (dot.bootstrap_ms, dot.bootstrap_families))
+        self.assertIsNotNone(dot.bootstrap_ms)
 
 
 class MainTests(unittest.TestCase):
@@ -697,6 +795,97 @@ class MainTests(unittest.TestCase):
                 err.getvalue().strip().splitlines()[0],
                 "Note: using 4 hostnames from local browser history; each is sent to every tested resolver. Use --workload public to avoid this.",
             )
+
+
+class FamilyTests(unittest.TestCase):
+    V6_IDS = {f"{name}-udp-v6" for name in ("cloudflare", "google", "quad9", "adguard", "opendns", "nextdns")}
+
+    def ids(self, mode, route=False):
+        with mock.patch.object(dnsgauge, "has_ipv6_route", return_value=route):
+            return {r.resolver_id for r in dnsgauge.build_resolvers(dnsgauge.SystemState("linux"), False, [], [], mode)}
+
+    def test_ipv6_defaults_follow_route_in_auto_only(self) -> None:
+        self.assertFalse(self.V6_IDS & self.ids("auto"))
+        self.assertLessEqual(self.V6_IDS, self.ids("auto", route=True))
+        self.assertLessEqual(self.V6_IDS, self.ids("both"))
+        self.assertLessEqual(self.V6_IDS, self.ids("ipv6"))
+        self.assertFalse(self.V6_IDS & self.ids("ipv4", route=True))
+
+    def test_has_ipv6_route(self) -> None:
+        with mock.patch("dns.query.udp") as udp:
+            self.assertTrue(REAL_HAS_IPV6_ROUTE())
+            self.assertEqual(udp.call_args.args[1], "2606:4700:4700::1111")
+            udp.side_effect = dns.exception.Timeout()  # a route exists but nothing answers
+            self.assertFalse(REAL_HAS_IPV6_ROUTE())
+
+    def test_family_mode_pins_auto_profiles(self) -> None:
+        for mode in ("ipv4", "ipv6"):
+            resolvers = dnsgauge.build_resolvers(dnsgauge.SystemState("linux"), False, [], ["https://x.example/dns-query"], mode)
+            self.assertEqual({r.family for r in resolvers}, {mode})
+
+    def test_provider_baseline_prefers_ipv4_udp(self) -> None:
+        resolvers = dnsgauge.build_resolvers(dnsgauge.SystemState("linux"), False, [], [], "both")
+        self.assertEqual(dnsgauge.choose_baseline_ids(["opendns"], resolvers), ["opendns-udp-v4"])
+
+    def test_doh_client_binds_requested_family(self) -> None:
+        for mode, address in (("ipv4", "0.0.0.0"), ("ipv6", "::")):
+            with mock.patch("httpx.HTTPTransport") as transport, mock.patch("httpx.Client"):
+                dnsgauge.run_measurements([], [], 1, 1.0, 1232, 0, 1, "skip", False, family_mode=mode)
+            transport.assert_called_once_with(http2=True, verify=True, local_address=address)
+        with mock.patch("httpx.HTTPTransport") as transport, mock.patch("httpx.Client"):
+            dnsgauge.run_measurements([], [], 1, 1.0, 1232, 0, 1, "skip", False)
+        transport.assert_not_called()
+
+    def test_family_flag_reaches_run_measurements(self) -> None:
+        with mock.patch.object(dnsgauge, "discover_system_state", return_value=dnsgauge.SystemState("linux")), mock.patch.object(
+            dnsgauge, "apply_bootstrap_measurements", side_effect=lambda r, *a: r
+        ), mock.patch.object(dnsgauge, "run_measurements", return_value=[]) as run, contextlib.redirect_stdout(io.StringIO()):
+            dnsgauge.main(["bench", "--workload", "public", "--family", "ipv6", "--format", "json"])
+        self.assertEqual(run.call_args.kwargs["family_mode"], "ipv6")
+
+
+class VpnAndSplitDnsTests(unittest.TestCase):
+    def test_scutil_supplemental_block_sets_split_dns(self) -> None:
+        self.assertTrue(dnsgauge.parse_scutil_dns(SCUTIL_SAMPLE).split_dns)
+        plain = SCUTIL_SAMPLE.replace("resolver #2\n  domain   : corp.example", "resolver #2\n  options  : mdns")
+        self.assertFalse(dnsgauge.parse_scutil_dns(plain).split_dns)
+
+    def test_resolvectl_default_route_domain_is_not_split(self) -> None:
+        self.assertFalse(dnsgauge.parse_resolvectl_status("Link 2 (eth0)\n    DNS Domain: ~.\n").split_dns)
+
+    def test_scutil_vpn(self) -> None:
+        self.assertFalse(dnsgauge.parse_scutil_dns(SCUTIL_SAMPLE).vpn_detected)
+        self.assertTrue(dnsgauge.parse_scutil_dns(SCUTIL_SAMPLE.replace("(en0)", "(utun4)")).vpn_detected)
+
+    def test_resolvectl_vpn(self) -> None:
+        sample = "Link 3 (WG0)\n    DNS Servers: 10.0.0.1\n"
+        self.assertTrue(dnsgauge.parse_resolvectl_status(sample).vpn_detected)
+        self.assertFalse(dnsgauge.parse_resolvectl_status(sample.replace("WG0", "eth0")).vpn_detected)
+        # a VPN link without resolvers is not one that answers DNS
+        self.assertFalse(dnsgauge.parse_resolvectl_status("Link 4 (tun0)\n    Current Scopes: none\n").vpn_detected)
+
+    def test_windows_vpn(self) -> None:
+        for alias, expected in (("Work VPN", True), ("ZeroTier One", True), ("Ethernet", False)):
+            payload = json.dumps({"InterfaceAlias": alias, "AddressFamily": 2, "ServerAddresses": ["10.0.0.1"]})
+            with self.subTest(alias=alias):
+                self.assertEqual(dnsgauge.parse_windows_dns_json(payload).vpn_detected, expected)
+
+    def test_vpn_note(self) -> None:
+        state = dnsgauge.SystemState("macos", resolvers=[dnsgauge.SystemResolver("10.0.0.1", "ipv4", "utun4")], vpn_detected=True)
+        with mock.patch("platform.system", return_value="Darwin"), mock.patch.object(dnsgauge, "run_command", return_value=""), mock.patch.object(
+            dnsgauge, "parse_scutil_dns", return_value=state
+        ):
+            self.assertIn("VPN interface detected", dnsgauge.discover_system_state().notes)
+
+
+class BrowserCandidateTests(unittest.TestCase):
+    def test_macos_firefox_profiles(self) -> None:
+        with tempfile.TemporaryDirectory() as home:
+            profile = Path(home) / "Library/Application Support/Firefox/Profiles/abc.default-release"
+            profile.mkdir(parents=True)
+            with mock.patch("platform.system", return_value="Darwin"), mock.patch("pathlib.Path.home", return_value=Path(home)):
+                candidates = dnsgauge.browser_history_candidates()
+        self.assertIn(("firefox:abc.default-release", str(profile / "places.sqlite"), "firefox"), candidates)
 
 
 class QuicAvailabilityTests(unittest.TestCase):

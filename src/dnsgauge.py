@@ -30,7 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from collections.abc import Iterable, Sequence
@@ -110,16 +110,22 @@ class ResolverProfile:
 
 DEFAULT_RESOLVERS: list[ResolverProfile] = [
     ResolverProfile("cloudflare-udp-v4", "Cloudflare", "UDP", "1.1.1.1", "ipv4"),
+    ResolverProfile("cloudflare-udp-v6", "Cloudflare", "UDP", "2606:4700:4700::1111", "ipv6"),
     ResolverProfile("cloudflare-doh", "Cloudflare", "DoH", "https://cloudflare-dns.com/dns-query"),
     ResolverProfile("google-udp-v4", "Google", "UDP", "8.8.8.8", "ipv4"),
+    ResolverProfile("google-udp-v6", "Google", "UDP", "2001:4860:4860::8888", "ipv6"),
     ResolverProfile("google-doh", "Google", "DoH", "https://dns.google/dns-query"),
     ResolverProfile("quad9-udp-v4", "Quad9", "UDP", "9.9.9.9", "ipv4"),
+    ResolverProfile("quad9-udp-v6", "Quad9", "UDP", "2620:fe::fe", "ipv6"),
     ResolverProfile("quad9-doh", "Quad9", "DoH", "https://dns.quad9.net/dns-query"),
     ResolverProfile("adguard-udp-v4", "AdGuard", "UDP", "94.140.14.14", "ipv4"),
+    ResolverProfile("adguard-udp-v6", "AdGuard", "UDP", "2a10:50c0::ad1:ff", "ipv6"),
     ResolverProfile("adguard-doh", "AdGuard", "DoH", "https://dns.adguard-dns.com/dns-query"),
     ResolverProfile("opendns-udp-v4", "OpenDNS", "UDP", "208.67.222.222", "ipv4"),
+    ResolverProfile("opendns-udp-v6", "OpenDNS", "UDP", "2620:119:35::35", "ipv6"),
     # Anonymous NextDNS (no profile ID, so no filtering); add yours with --doh https://dns.nextdns.io/<id>.
     ResolverProfile("nextdns-udp-v4", "NextDNS", "UDP", "45.90.28.0", "ipv4"),
+    ResolverProfile("nextdns-udp-v6", "NextDNS", "UDP", "2a07:a8c0::", "ipv6"),
     ResolverProfile("nextdns-doh", "NextDNS", "DoH", "https://dns.nextdns.io/dns-query"),
     # Encrypted transports, listed only where the provider serves them (checked 2026-12).
     # cloudflare-dns.com resolves to DoH-only front ends; DoT is served on 1.1.1.1.
@@ -305,6 +311,13 @@ def _scutil_interface(block: str) -> str:
     return match.group(1) if match else ""
 
 
+def is_vpn_interface(name: str, os_name: str) -> bool:
+    name = name.lower()
+    if os_name == "windows":  # aliases are free-form names such as "Work VPN"
+        return any(word in name for word in ("vpn", "wireguard", "tailscale", "openvpn", "tap", "zerotier"))
+    return name.startswith(("utun", "ipsec", "ppp", "tun", "tap", "wg", "tailscale", "zt"))
+
+
 def parse_scutil_dns(output: str) -> SystemState:
     state = SystemState(os_name="macos")
     if not output:
@@ -312,11 +325,14 @@ def parse_scutil_dns(output: str) -> SystemState:
     main_text, _, scoped_text = output.partition("DNS configuration (for scoped queries)")
     scoped = _scutil_blocks(scoped_text)
     # General blocks only: domain-specific, supplemental and mdns blocks are not the default resolver.
-    general = [
-        (block, nameservers)
-        for block, nameservers in _scutil_blocks(main_text)
-        if not re.search(r"^\s*domain\s*:", block, re.MULTILINE) and "Supplemental" not in block and "mdns" not in block
-    ]
+    general = []
+    for block, nameservers in _scutil_blocks(main_text):
+        if "mdns" in block:  # present on every Mac; not split DNS
+            continue
+        if re.search(r"^\s*domain\s*:", block, re.MULTILINE) or "Supplemental" in block:
+            state.split_dns = True
+        else:
+            general.append((block, nameservers))
     interface_by_nameserver: dict[str, str] = {}
     for block, nameservers in scoped:
         for nameserver in nameservers:
@@ -338,6 +354,7 @@ def parse_scutil_dns(output: str) -> SystemState:
             state.resolvers.append(SystemResolver(nameserver, family, interface, "scutil"))
             if nameserver.startswith("127.") or nameserver == "::1":
                 state.local_stub = True
+    state.vpn_detected = any(is_vpn_interface(r.interface, state.os_name) for r in state.resolvers)
     return state
 
 
@@ -395,8 +412,9 @@ def parse_resolvectl_status(output: str) -> SystemState:
             for domain in line.split(":", 1)[1].split():
                 if domain != "~." and domain not in state.search_domains:
                     state.search_domains.append(domain)
-                if domain.startswith("~"):
+                if domain.startswith("~") and domain != "~.":  # "~." is the default route, not a split
                     state.split_dns = True
+    state.vpn_detected = any(is_vpn_interface(r.interface, state.os_name) for r in state.resolvers)
     return state
 
 
@@ -434,6 +452,7 @@ def parse_windows_dns_json(contents: str) -> SystemState:
             state.resolvers.append(SystemResolver(nameserver, family, interface, "powershell"))
             if nameserver.startswith("127.") or nameserver == "::1":
                 state.local_stub = True
+    state.vpn_detected = any(is_vpn_interface(r.interface, state.os_name) for r in state.resolvers)
     return state
 
 
@@ -475,6 +494,8 @@ def discover_system_state() -> SystemState:
         notes.append("local stub/cache detected")
     if state.split_dns:
         notes.append("split DNS detected")
+    if state.vpn_detected:
+        notes.append("VPN interface detected")
     state.notes = notes
     return state
 
@@ -561,6 +582,7 @@ def browser_history_candidates() -> list[tuple[str, str, str]]:
                 ("safari", str(home / "Library/Safari/History.db"), "safari"),
             ]
         )
+        candidates.extend((f"firefox:{p.name}", str(p / "places.sqlite"), "firefox") for p in (home / "Library/Application Support/Firefox/Profiles").glob("*"))
     elif system == "windows":
         local = Path(os.environ.get("LOCALAPPDATA", ""))
         roaming = Path(os.environ.get("APPDATA", ""))
@@ -764,6 +786,15 @@ def family_from_endpoint(endpoint: str) -> str:
     return "ipv6" if ":" in endpoint and not endpoint.startswith("http") else "ipv4"
 
 
+def has_ipv6_route() -> bool:
+    # A real query: a host can have an IPv6 route that delivers nothing.
+    try:
+        dns.query.udp(dns.message.make_query(".", "NS"), "2606:4700:4700::1111", timeout=1.0)
+    except Exception:
+        return False
+    return True
+
+
 def build_resolvers(
     system_state: SystemState,
     include_current: bool,
@@ -797,7 +828,10 @@ def build_resolvers(
                 seen.add(("UDP", profile.endpoint))
                 resolvers.append(profile)
 
+    skip_ipv6_defaults = family_mode == "auto" and not has_ipv6_route()
     for profile in DEFAULT_RESOLVERS:
+        if skip_ipv6_defaults and profile.family == "ipv6":
+            continue
         key = (profile.protocol, profile.endpoint)
         if include_family(profile.family) and key not in seen:
             seen.add(key)
@@ -831,6 +865,9 @@ def build_resolvers(
                     source="custom",
                 )
             )
+    if family_mode in {"ipv4", "ipv6"}:
+        # Encrypted transports pick their socket family from the profile, so "auto" has to be pinned.
+        resolvers = [replace(profile, family=family_mode) if profile.family == "auto" else profile for profile in resolvers]
     return [profile for profile in resolvers if profile.protocol in protocols]
 
 
@@ -840,20 +877,23 @@ def measure_doh_bootstrap(profile: ResolverProfile, family_mode: str) -> tuple[f
     host = urlparse(profile.endpoint).hostname
     if not host:
         return None, ()
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return None, (f"ipv{literal.version}",)
     resolver = dns.resolver.Resolver()
     start = time.perf_counter()
     families: list[str] = []
-    try:
-        if family_mode in {"auto", "both", "ipv4"}:
-            answers = resolver.resolve(host, "A")
-            if answers:
-                families.append("ipv4")
-        if family_mode in {"auto", "both", "ipv6"}:
-            answers = resolver.resolve(host, "AAAA")
-            if answers:
-                families.append("ipv6")
-    except Exception:
-        pass
+    for family, rdtype in (("ipv4", "A"), ("ipv6", "AAAA")):
+        if family_mode not in {"auto", "both", family}:
+            continue
+        try:
+            if resolver.resolve(host, rdtype):
+                families.append(family)
+        except Exception:
+            pass
     elapsed = (time.perf_counter() - start) * 1000.0
     return elapsed, tuple(sorted(set(families)))
 
@@ -864,10 +904,15 @@ def apply_bootstrap_measurements(
     family_mode: str,
 ) -> list[ResolverProfile]:
     updated: list[ResolverProfile] = []
+    # One lookup per hostname: a repeat would time the cache, not the cold bootstrap.
+    by_host: dict[str | None, tuple[float | None, tuple[str, ...]]] = {}
     for profile in resolvers:
         bootstrap_ms, families = (None, ())
         if profile.protocol in ENCRYPTED_PROTOCOLS and bootstrap_mode != "skip":
-            bootstrap_ms, families = measure_doh_bootstrap(profile, family_mode)
+            host = urlparse(profile.endpoint).hostname
+            if host not in by_host:
+                by_host[host] = measure_doh_bootstrap(profile, family_mode)
+            bootstrap_ms, families = by_host[host]
         family = profile.family
         if families and profile.family == "auto":
             if len(families) == 1:
@@ -1054,8 +1099,15 @@ def open_session(profile: ResolverProfile, timeout: float) -> Any:
     host = parsed.hostname or ""
     port = parsed.port or (443 if profile.protocol == "DoH3" else 853)
     family = {"ipv4": socket.AF_INET, "ipv6": socket.AF_INET6}.get(profile.family, socket.AF_UNSPEC)
-    addresses = list(dict.fromkeys(info[4][0] for info in socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)))
+    addresses = list(dict.fromkeys(info[4][0] for info in socket.getaddrinfo(host, port, family, socket.SOCK_STREAM if profile.protocol == "DoT" else socket.SOCK_DGRAM)))
     error: Exception = OSError(f"no addresses for {host}")
+    if profile.protocol != "DoT" and addresses:
+        # One handshake per address family, sharing --timeout, so a blocked server costs about one timeout.
+        by_family: dict[bool, str] = {}
+        for address in addresses:
+            by_family.setdefault(":" in address, address)
+        addresses = list(by_family.values())
+        timeout /= len(addresses)
     for address in addresses:
         try:
             if profile.protocol == "DoT":
@@ -1069,8 +1121,15 @@ def open_session(profile: ResolverProfile, timeout: float) -> Any:
                     raise
             # SyncQuicManager has no close(); closing the connection is enough.
             manager = dns.quic.SyncQuicManager(server_name=host, h3=profile.protocol == "DoH3")
-            return manager.connect(address, port), address
-        except (OSError, dns.exception.DNSException) as exc:
+            connection = manager.connect(address, port)
+            try:
+                # connect() returns before the handshake; make_stream() waits for it, so a dead address fails here.
+                connection.make_stream(timeout)
+            except BaseException:
+                connection.close()
+                raise
+            return connection, address
+        except Exception as exc:  # includes dns.quic.UnexpectedEOF, which is not a DNSException
             error = exc
     raise error
 
@@ -1157,6 +1216,7 @@ def run_measurements(
     seed: int | None,
     bootstrap_mode: str,
     show_progress: bool,
+    family_mode: str = "auto",
 ) -> list[Measurement]:
     rng = random.Random(seed)
     all_tasks: list[tuple[int, ResolverProfile, WorkloadEntry, tuple[str, int]]] = []
@@ -1176,7 +1236,12 @@ def run_measurements(
     ema_ms: float | None = None
     measurements: list[Measurement] = []
     bootstrap_included: set[str] = set()
-    doh_client = httpx.Client(http2=True, verify=True)
+    source_address = {"ipv4": "0.0.0.0", "ipv6": "::"}.get(family_mode)
+    if source_address:
+        # Binding the source address makes connects to the other family fail.
+        doh_client = httpx.Client(transport=httpx.HTTPTransport(http2=True, verify=True, local_address=source_address))
+    else:
+        doh_client = httpx.Client(http2=True, verify=True)
     sessions: dict[str, Any] = {}
     try:
         for pass_index, resolver, entry, qtype in all_tasks:
@@ -1221,7 +1286,8 @@ def choose_baseline_ids(
 ) -> list[str]:
     available_ids = {resolver.resolver_id for resolver in resolvers}
     # A provider name keeps meaning its UDP/DoH resolver (the last one wins); newer transports only fill gaps.
-    by_legacy_last = sorted(resolvers, key=lambda resolver: resolver.protocol in {"UDP", "DoH"})
+    # Within those, IPv6 sorts first so that adding it does not move a provider name off IPv4.
+    by_legacy_last = sorted(resolvers, key=lambda resolver: (resolver.protocol in {"UDP", "DoH"}, resolver.family != "ipv6"))
     available_provider_keys = {resolver.provider.lower(): resolver.resolver_id for resolver in by_legacy_last}
     baseline_ids: list[str] = []
     for token in (requested or list(DEFAULT_BASELINE_IDS)):
@@ -1355,8 +1421,8 @@ def compute_score(metrics: AggregateMetrics) -> float:
     semantic_component = (metrics.semantic_success_pct / 100.0) * 10.0
     tail_component = 12.0 * (50.0 / (p95 + 50.0))
     worst_tail_component = 4.0 * (50.0 / (p99 + 50.0))
-    median_component = 2.0 * (50.0 / (p50 + 25.0))
-    stability_component = 2.0 * (20.0 / (jitter + 10.0))
+    median_component = 2.0 * (25.0 / (p50 + 25.0))
+    stability_component = 2.0 * (10.0 / (jitter + 10.0))
     penalty = (metrics.suspicious_pct * 0.35) + (metrics.empty_answer_pct * 0.2)
     return max(
         0.0,
@@ -1417,7 +1483,7 @@ def recommend_resolver(results: list[ResolverResult], target_os: str) -> Recomme
         confidence = "low"
     elif runner_up is None:
         confidence = "medium"
-    elif winner.score - runner_up.score >= 8 and winner.overall.correctness_pct >= 99.0:
+    elif winner.score - runner_up.score >= 4 and winner.overall.correctness_pct >= 99.0:
         confidence = "high"
     reasons = [
         f"best score ({winner.score:.1f})",
@@ -1682,6 +1748,7 @@ def run_bench_or_recommend(args: argparse.Namespace) -> int:
         seed=args.seed,
         bootstrap_mode=args.bootstrap_mode,
         show_progress=args.format == "table" and sys.stderr.isatty(),
+        family_mode=args.family,
     )
     baseline_ids = choose_baseline_ids(args.correctness_baseline, resolvers)
     apply_correctness_validation(measurements, baseline_ids)

@@ -22,6 +22,7 @@ DNSgauge no longer presents itself as an “absolute fastest DNS benchmark.” I
 - UDP, DoH, DoT, DoH3 (HTTP/3) and DoQ (DNS over QUIC) benchmarking
 - macOS, Linux, and Windows resolver discovery
 - Current resolver inclusion by default
+- IPv4 and IPv6 UDP defaults (IPv6 ones are included in `--family auto` only when an IPv6 test query gets a reply)
 - Correctness-aware scoring with baseline comparison
 - Controlled NXDOMAIN cases to catch rewrite behavior
 - Cold vs warm pass reporting
@@ -125,7 +126,7 @@ Recommendation-oriented output. Prints:
 Benchmark-oriented output. Same measurements, but optimized for comparison and JSON export.
 
 ### `dnsgauge inspect`
-Shows detected interfaces, system resolvers, resolver family, and notes like split-DNS or local stub detection when available.
+Shows detected interfaces, system resolvers, resolver family, and notes like split-DNS, VPN interface or local stub detection when available. A VPN is guessed from the interface name of a configured resolver (for example `utun`, `wg`, `tailscale`); split DNS is not detected on Windows.
 
 ## Important Flags
 
@@ -133,7 +134,7 @@ Shows detected interfaces, system resolvers, resolver family, and notes like spl
 | :--- | :--- |
 | `--workload {auto,browser,system,public,file}` | Choose where test domains come from |
 | `--domains-file PATH` | Use an exact domain list |
-| `--family {auto,ipv4,ipv6,both}` | Filter by address family where possible |
+| `--family {auto,ipv4,ipv6,both}` | `ipv4`/`ipv6` pin every transport to that family (DoH then ignores proxy environment variables). `auto` (default) adds the IPv6 UDP defaults only when a 1s test query to `2606:4700:4700::1111` gets a reply; `both` always adds them |
 | `--protocols LIST` | Transports to test, comma-separated: `udp,doh,dot,doh3,doq` (default: all) |
 | `--bootstrap-mode {measure,separate,skip}` | Control how hostname bootstrap resolution is handled for DoH, DoT, DoH3 and DoQ |
 | `--correctness-baseline VALUE` | Add a baseline resolver id or provider name |
@@ -173,6 +174,8 @@ Resolvers are ranked with correctness first:
 - p95 and p99 latency
 - p50 latency and jitter
 
+The score is out of 100.
+
 A fast resolver that rewrites answers should not beat a slightly slower resolver that behaves correctly.
 
 ## Output Notes
@@ -184,7 +187,7 @@ Printed before results to avoid benchmarking without context. This section attem
 - configured resolvers
 - resolver family
 - local stubs and caches
-- split-DNS hints
+- split-DNS and VPN hints
 
 ### Cold vs Warm
 - `Cold`: pass 1
@@ -196,14 +199,14 @@ If you only run one pass, warm metrics are intentionally blank.
 Confidence is based on:
 
 - correctness level
-- score margin over the runner-up
+- score margin over the runner-up (`high` needs at least 4 points)
 - sample quality
 
 ## Privacy
 
 Browser-history workload mode reads history locally:
 
-- the default `auto` workload reads recent browser-history hostnames when it can
+- the default `auto` workload reads recent browser-history hostnames when it can (Chrome, Edge, Brave, Safari and Firefox on macOS)
 - each hostname is sent to every tested resolver, and a notice is printed when this happens; use `--workload public` to avoid it
 - DNSgauge does not upload browsing history anywhere else
 - no telemetry is sent
@@ -251,11 +254,12 @@ The `Release` workflow runs CI, publishes the GitHub release, and updates `url` 
 
 ## Limitations
 
+- Bootstrap timing looks up each endpoint hostname once per run; transports that share a hostname report the same value. IP-literal endpoints have no bootstrap time.
 - DoH bootstrap timing is measured separately, but transport stacks can still behave differently in real applications.
 - Answer correctness uses conservative heuristics to avoid false positives, especially for CDN-heavy `A` and `AAAA` records.
 - System-wide custom DoH configuration is still OS-specific; DNSgauge only prints manual guidance.
 - DoT, DoH3 and DoQ defaults cover only providers that served each protocol when last checked: DoT for all six; DoH3 for all except OpenDNS; DoQ for Quad9, AdGuard and NextDNS.
-- DoT, DoH3 and DoQ keep one connection per resolver open for the run, as DoH already does: the first query to each resolver includes the TLS or QUIC handshake, and later queries reuse the connection. A connection the server closed while idle is reopened once.
+- DoT, DoH3 and DoQ keep one connection per resolver open for the run, as DoH already does: the first query to each resolver includes the TLS or QUIC handshake, and later queries reuse the connection. A connection the server closed while idle is reopened once. A DoH3 or DoQ connect tries one address per IP family and splits `--timeout` between them.
 
 ## License
 
