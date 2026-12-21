@@ -15,12 +15,43 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Python
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+          activate-environment: true
+
+      - name: Install package with dev tools
+        run: uv pip install -e ".[quic,dev]"
+
+      - name: Ruff check
+        run: ruff check src tests
+
+      - name: Ruff format
+        run: ruff format --check src tests
+
+      - name: Mypy
+        run: mypy src
+
   test:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.10", "3.12", "3.14"]
+        python-version: ["3.10", "3.12", "3.15"]
+        # extras is a matrix axis so the include below adds a leg instead of
+        # merging into the existing ubuntu 3.15 one.
+        extras: [""]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.15"
+            extras: "[quic]"
     # macOS jobs from trusted events (push to main, release tags via workflow_call,
     # manual dispatch) run on the self-hosted Mac. Pull requests stay on GitHub-hosted
     # runners: this repo is public, so PR code must never run on the self-hosted machine.
@@ -40,7 +71,11 @@ jobs:
           activate-environment: true
 
       - name: Install package
-        run: uv pip install .
+        run: uv pip install ".${{ matrix.extras }}"
+
+      - name: Check QUIC imports
+        if: matrix.extras == '[quic]'
+        run: python -c "import aioquic, dns.quic"
 
       - name: Run unit tests
         run: python -m unittest discover -s tests -p "test_*.py"

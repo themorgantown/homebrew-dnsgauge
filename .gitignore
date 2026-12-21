@@ -9,3 +9,6 @@ temp.md
 results_doh_warm.txt
 results_udp_mixed.txt
 /dist/
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
