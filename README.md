@@ -27,7 +27,7 @@ DNSgauge no longer presents itself as an “absolute fastest DNS benchmark.” I
 - Controlled NXDOMAIN cases to catch rewrite behavior
 - Cold vs warm pass reporting
 - Table and JSON output formats
-- Manual switch guidance for macOS, Linux, and Windows
+- Manual switch guidance for macOS, Linux, and Windows: exact commands for the active interface, printed and never run
 
 ## Installation
 
@@ -125,6 +125,9 @@ Recommendation-oriented output. Prints:
 ### `dnsgauge bench`
 Benchmark-oriented output. Same measurements, but optimized for comparison and JSON export.
 
+### `dnsgauge compare A.json B.json [--format table|json]`
+Compares two JSON reports from `bench` or `recommend --format json`, matching resolvers by `resolver_id`. Shows score, p95 and correctness for A and B with deltas (B minus A). Resolvers present in only one file are marked missing. A missing, invalid or wrong `schema_version` file prints an error and exits with status 2.
+
 ### `dnsgauge inspect`
 Shows detected interfaces, system resolvers, resolver family, and notes like split-DNS, VPN interface or local stub detection when available. A VPN is guessed from the interface name of a configured resolver (for example `utun`, `wg`, `tailscale`); split DNS is not detected on Windows.
 
@@ -136,11 +139,18 @@ Shows detected interfaces, system resolvers, resolver family, and notes like spl
 | `--no-dnssec-check` | Skip the DNSSEC probe (one extra query per resolver for `dnssec-failed.org`, which a validating resolver answers with SERVFAIL) |
 | `--domains-file PATH` | Use an exact domain list |
 | `--family {auto,ipv4,ipv6,both}` | `ipv4`/`ipv6` pin every transport to that family (DoH then ignores proxy environment variables). `auto` (default) adds the IPv6 UDP defaults only when a 1s test query to `2606:4700:4700::1111` gets a reply; `both` always adds them |
+| `--dot HOST[:PORT]` | Add a custom DoT server (also `tls://HOST[:PORT]`). Repeatable. Shown as provider `Custom`, id `custom-dot-N` |
+| `--doh3 URL` | Add a custom DoH3 endpoint (`https://...`). Repeatable. Needs the `quic` extra; skipped without it |
+| `--doq HOST[:PORT]` | Add a custom DoQ server (also `quic://HOST[:PORT]`). Repeatable. Needs the `quic` extra; skipped without it |
+| `--providers LIST` | Only test these providers, comma-separated and case-insensitive, for example `cloudflare,quad9,current,custom`. `current` is your system resolver(s). Unknown names are rejected with the valid list |
 | `--protocols LIST` | Transports to test, comma-separated: `udp,doh,dot,doh3,doq` (default: all) |
 | `--bootstrap-mode {measure,separate,skip}` | Time the hostname lookup for DoH, DoT, DoH3 and DoQ and report it separately (`separate`, default), or `skip` it. `measure` is kept and now does the same as `separate`: the lookup time is no longer added to any query latency |
 | `--correctness-baseline VALUE` | Add a baseline resolver id or provider name |
 | `--include-current` / `--no-current` | Include or skip current system resolvers |
 | `--format {table,json}` | Human or machine-readable output |
+| `--verbose` | Table only: add jitter, setup ms, DNSSEC, timeout %, filtered % and policy columns (the table always shows p50) |
+| `--output PATH` | Write the table or JSON report to `PATH` instead of stdout; prints `wrote PATH` to stderr |
+| `--quiet` | Suppress the progress line and informational notes (including `wrote PATH`); errors still print |
 | `--passes N` | Number of passes; pass 1 is cold, later passes are warm |
 | `--pace-ms N` | Delay between queries to the same resolver, to reduce load bias (default 40) |
 | `--workers N` | Resolvers benchmarked in parallel (default 4; 1 is sequential). Each resolver's queries stay sequential |
@@ -208,6 +218,9 @@ Each resolver runs all of pass 1 before pass 2, in its own shuffled order.
 - A DoT, DoH3 or DoQ connection the server closed while idle is reopened, and only the successful attempt is timed. JSON counts these in `reconnects` (per resolver) and flags the query with `reconnected`. DoH reconnects happen inside the HTTP client and are not counted.
 - After `--max-consecutive-failures` transport failures in a row, the resolver's remaining queries are recorded as failed with `semantic_kind: "skipped"`, so totals stay comparable. JSON sets `circuit_open` and a caveat says so.
 
+### Keep vs Switch
+If your current resolver has at least 99% correctness, a p95 within 5 ms of the best resolver and a score within 3 points of it, `recommend` tells you to keep it and prints no switch steps. Table output shows `Keep current:` instead of `Winner:`; JSON sets `recommendation.keep_current` to `true`, `winner` to the current resolver and `switch_steps` to `[]`.
+
 ### Recommendation Confidence
 Confidence is based on:
 
@@ -229,15 +242,16 @@ Browser-history workload mode reads history locally:
 
 ### macOS
 - Resolver discovery uses `scutil --dns`
-- Manual switch guidance targets System Settings DNS configuration
+- Switch guidance prints a `networksetup -setdnsservers "<service>" <ip>` command; the service name is looked up from the active device with `networksetup -listallhardwareports` (falls back to `Wi-Fi`)
 
 ### Linux
 - Resolver discovery prefers `resolvectl status`
 - Falls back to `/etc/resolv.conf`
-- Switch guidance is generic because Linux network stacks vary by distro and desktop
+- Switch guidance prints `resolvectl dns <interface> <ip>` and an `nmcli` line for a persistent change; the NetworkManager connection name is left for you to fill in
 
 ### Windows
 - Resolver discovery uses PowerShell `Get-DnsClientServerAddress`
+- Switch guidance prints a `Set-DnsClientServerAddress -InterfaceAlias "<alias>"` command
 - Cache-based workloads use `Get-DnsClientCache` when available
 
 ## Development

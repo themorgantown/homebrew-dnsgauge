@@ -787,6 +787,96 @@ class ResolverSelectionTests(unittest.TestCase):
         self.assertNotIn("Cloudflare 1.1.1.1", table)
 
 
+HARDWARE_PORTS = """Hardware Port: Thunderbolt Bridge
+Device: bridge0
+
+Hardware Port: Wi-Fi
+Device: en0
+Ethernet Address: aa:bb
+
+Hardware Port: USB 10/100 LAN
+Device: en5
+"""
+
+
+class CustomEndpointTests(unittest.TestCase):
+    def test_normalized_args(self) -> None:
+        args = dnsgauge.parse_args(["--dot", "dns.example", "--dot", "tls://a.example:8853", "--doq", "q.example:853", "--doq", "quic://r.example", "--doh3", "https://h.example/dns-query"])
+        self.assertEqual(args.dot, ["tls://dns.example", "tls://a.example:8853"])
+        self.assertEqual(args.doq, ["quic://q.example:853", "quic://r.example"])
+        self.assertEqual(args.doh3, ["https://h.example/dns-query"])
+
+    def test_bad_endpoints_exit(self) -> None:
+        bad = [["--dot", "quic://x.example"], ["--dot", "x.example:99999"], ["--dot", "tls://"], ["--doq", "tls://x.example"], ["--doq", "x.example/path"], ["--doh3", "http://x.example/dns"]]
+        for argv in bad:
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                dnsgauge.parse_args(argv)
+
+    def test_build_resolvers_adds_custom(self) -> None:
+        resolvers = dnsgauge.build_resolvers(
+            dnsgauge.SystemState("linux"), False, [], [], "auto", dnsgauge.PROTOCOLS, ["tls://d.example"], ["https://h.example/q"], ["quic://q.example"]
+        )
+        custom = {r.resolver_id: r for r in resolvers if r.source == "custom"}
+        self.assertEqual(set(custom), {"custom-dot-1", "custom-doh3-1", "custom-doq-1"})
+        self.assertEqual(
+            [(r.provider, r.protocol, r.endpoint) for r in custom.values()],
+            [("Custom", "DoT", "tls://d.example"), ("Custom", "DoH3", "https://h.example/q"), ("Custom", "DoQ", "quic://q.example")],
+        )
+
+    def test_quic_skip_drops_custom_quic(self) -> None:
+        resolvers = dnsgauge.build_resolvers(dnsgauge.SystemState("linux"), False, [], [], "auto", ["DoT"], ["tls://d.example"], ["https://h.example/q"], ["quic://q.example"])
+        self.assertEqual([r.resolver_id for r in resolvers if r.source == "custom"], ["custom-dot-1"])
+
+
+class ProvidersTests(unittest.TestCase):
+    def test_arg(self) -> None:
+        self.assertEqual(dnsgauge.parse_args(["--providers", "Cloudflare, QUAD9,current"]).providers, ["cloudflare", "quad9", "current"])
+        self.assertIsNone(dnsgauge.parse_args([]).providers)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            dnsgauge.parse_args(["--providers", "cloudflare,nope"])
+        self.assertIn("cloudflare", err.getvalue())
+        self.assertIn("custom", err.getvalue())
+
+    def test_filter(self) -> None:
+        state = dnsgauge.SystemState("linux", resolvers=[dnsgauge.SystemResolver("192.0.2.9", "ipv4")])
+        resolvers = dnsgauge.build_resolvers(state, True, ["192.0.2.1"], [], "auto")
+        kept = dnsgauge.filter_providers(resolvers, ["quad9", "current", "custom"])
+        self.assertEqual({r.provider for r in kept}, {"Quad9", "Current Resolver", "Custom"})
+        self.assertEqual({r.provider for r in dnsgauge.filter_providers(resolvers, ["cloudflare"])}, {"Cloudflare"})
+        self.assertEqual(dnsgauge.filter_providers(resolvers, None), resolvers)
+
+
+class SwitchStepsTests(unittest.TestCase):
+    def steps(self, os_name, iface, ip="1.1.1.1", ports=HARDWARE_PORTS):
+        profile = dnsgauge.ResolverProfile("x", "Cloudflare", "UDP", ip)
+        with mock.patch.object(dnsgauge, "run_command", return_value=ports) as run:
+            return "\n".join(dnsgauge.manual_switch_steps(profile, os_name, iface)), run
+
+    def test_macos_maps_device_to_service(self) -> None:
+        text, run = self.steps("macos", "en5")
+        run.assert_called_once_with(["networksetup", "-listallhardwareports"])
+        self.assertIn('networksetup -setdnsservers "USB 10/100 LAN" 1.1.1.1', text)
+
+    def test_macos_fallback(self) -> None:
+        for iface, ports in [("en9", HARDWARE_PORTS), ("", HARDWARE_PORTS), ("en0", "")]:
+            with self.subTest(iface=iface):
+                text, _ = self.steps("macos", iface, ports=ports)
+                self.assertIn('networksetup -setdnsservers "Wi-Fi" 1.1.1.1', text)
+
+    def test_linux_and_windows(self) -> None:
+        text, run = self.steps("linux", "eth0", "2606:4700:4700::1111")
+        run.assert_not_called()
+        self.assertIn("resolvectl dns eth0 2606:4700:4700::1111", text)
+        self.assertIn("ipv6.dns 2606:4700:4700::1111", text)
+        text, _ = self.steps("windows", "Ethernet 2")
+        self.assertIn('Set-DnsClientServerAddress -InterfaceAlias "Ethernet 2" -ServerAddresses 1.1.1.1', text)
+
+    def test_encrypted_guidance_unchanged_and_names_host(self) -> None:
+        profile = dnsgauge.ResolverProfile("q", "Quad9", "DoQ", "quic://dns.quad9.net")
+        self.assertIn("`dns.quad9.net`", dnsgauge.manual_switch_steps(profile, "linux", "eth0")[0])
+
+
 class CorrectnessTableTests(unittest.TestCase):
     def test_cases(self) -> None:
         cases = [
@@ -823,6 +913,47 @@ class RecommendTests(unittest.TestCase):
         for name, results, expected in cases:
             with self.subTest(name):
                 self.assertEqual(dnsgauge.recommend_resolver(results, "linux").confidence, expected)
+
+
+class KeepCurrentTests(unittest.TestCase):
+    def results(self, cur_score, cur_p95, cur_correct=100.0):
+        win = fake_result("win", 90, 100)
+        win.overall.p95_ms = 20.0
+        cur = fake_result("cur", cur_score, cur_correct)
+        cur.profile = dnsgauge.ResolverProfile("cur", "Current Resolver", "UDP", "192.0.2.9", "ipv4", is_current=True, source="system")
+        cur.overall.p95_ms = cur_p95
+        return [win, cur]
+
+    def test_keep_when_close(self) -> None:
+        rec = dnsgauge.recommend_resolver(self.results(87, 25), "linux")
+        self.assertTrue(rec.keep_current)
+        self.assertEqual(rec.winner.profile.resolver_id, "cur")
+        self.assertIn("keep your current resolver", rec.reasons[0])
+
+    def test_switch_when_not_close(self) -> None:
+        for name, results in [("score", self.results(86.9, 25)), ("p95", self.results(87, 25.1)), ("correct", self.results(87, 25, 98.9))]:
+            with self.subTest(name):
+                rec = dnsgauge.recommend_resolver(results, "linux")
+                self.assertFalse(rec.keep_current)
+                self.assertEqual(rec.winner.profile.resolver_id, "win")
+
+    def test_output_has_no_switch_steps(self) -> None:
+        results = self.results(87, 25)
+        state = dnsgauge.SystemState("linux", active_interface="eth0")
+        for fmt in ["table", "json"]:
+            out = io.StringIO()
+            with self.subTest(fmt=fmt), mock.patch.object(dnsgauge, "discover_system_state", return_value=state), mock.patch.object(
+                dnsgauge, "build_workload", return_value=([], {"requested_mode": "public", "selected_source": "public", "positive_domains": 0, "nxdomain_cases": 0})
+            ), mock.patch.object(dnsgauge, "run_measurements", return_value=[]), mock.patch.object(
+                dnsgauge, "apply_bootstrap_measurements", side_effect=lambda r, *a: r
+            ), mock.patch.object(dnsgauge, "build_results", return_value=results), contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                dnsgauge.main(["recommend", "--format", fmt])
+            if fmt == "json":
+                rec = json.loads(out.getvalue())["recommendation"]
+                self.assertEqual((rec["winner"], rec["keep_current"], rec["switch_steps"]), ("cur", True, []))
+            else:
+                self.assertIn("Keep current:", out.getvalue())
+                self.assertNotIn("Switch Guidance", out.getvalue())
 
 
 def scored_result(resolver_id: str, p50: float, p95: float, p99: float, jitter: float = 3.0) -> "dnsgauge.ResolverResult":
@@ -969,6 +1100,77 @@ class MainTests(unittest.TestCase):
             )
 
 
+class ReportOutputTests(MainTests):
+    def test_table_has_p50_and_verbose_columns(self) -> None:
+        m = dnsgauge.aggregate_metrics([make_measurement()])
+        res = dnsgauge.ResolverResult(dnsgauge.ResolverProfile("c", "Cloudflare", "UDP", "1.1.1.1", policy="unfiltered"), m, m, m, 1.0, [], [])
+        plain, verbose = dnsgauge.results_table([res]), dnsgauge.results_table([res], verbose=True)
+        self.assertIn("p50", plain)
+        self.assertNotIn("Jitter", plain)
+        for col in ["Jitter", "Setup", "DNSSEC", "T/O", "Filt", "Policy"]:
+            self.assertIn(col, verbose)
+        self.assertIn("unfiltered", verbose)
+
+    def test_output_writes_file_not_stdout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "r.json"
+            rc, out, err = self.run_main(["bench", "--format", "json", "--output", str(path)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(out, "")
+            self.assertIn(f"wrote {path}", err)
+            self.assertEqual(json.loads(path.read_text())["schema_version"], 1)
+            rc, out, err = self.run_main(["bench", "--output", str(path), "--quiet"])
+            self.assertEqual((out, err), ("", ""))
+            self.assertIn("Rank", path.read_text())
+
+    def test_quiet_suppresses_notes(self) -> None:
+        with mock.patch.object(dnsgauge.dns.quic, "have_quic", False):
+            _, _, err = self.run_main(["bench", "--format", "json"])
+            self.assertIn("skipping DoH3", err)
+            _, _, err = self.run_main(["bench", "--format", "json", "--quiet"])
+            self.assertEqual(err, "")
+
+
+class CompareTests(unittest.TestCase):
+    def report(self, tmp, name, rows, version=1):
+        path = Path(tmp) / name
+        path.write_text(json.dumps({"schema_version": version, "results": [
+            {"resolver": {"resolver_id": rid}, "score": score, "overall": {"p95_ms": p95, "correctness_pct": 100.0}}
+            for rid, score, p95 in rows]}))
+        return str(path)
+
+    def run_cmd(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = dnsgauge.main(["compare", *argv])
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_compare_json_and_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self.report(tmp, "a.json", [("x", 80.0, 40.0), ("only-a", 70.0, 50.0)])
+            b = self.report(tmp, "b.json", [("x", 85.0, 30.0), ("only-b", 60.0, 20.0)])
+            rc, out, _ = self.run_cmd(a, b, "--format", "json")
+            rows = {r["resolver_id"]: r for r in json.loads(out)["results"]}
+            self.assertEqual(rc, 0)
+            self.assertEqual((rows["x"]["score_delta"], rows["x"]["p95_delta"]), (5.0, -10.0))
+            self.assertEqual((rows["only-a"]["missing"], rows["only-b"]["missing"]), ("B", "A"))
+            rc, out, _ = self.run_cmd(a, b)
+            self.assertIn("missing in B", out)
+            self.assertIn("+5.0", out)
+
+    def test_bad_files_give_error_not_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            good = self.report(tmp, "g.json", [("x", 1.0, 1.0)])
+            wrong = self.report(tmp, "w.json", [("x", 1.0, 1.0)], version=2)
+            bad = Path(tmp) / "bad.json"
+            bad.write_text("{nope")
+            for other in [str(Path(tmp) / "missing.json"), str(bad), wrong]:
+                rc, out, err = self.run_cmd(good, other)
+                self.assertNotEqual(rc, 0)
+                self.assertEqual(out, "")
+                self.assertIn("dnsgauge: error:", err)
+
+
 class FamilyTests(unittest.TestCase):
     V6_IDS = {f"{name}-udp-v6" for name in ("cloudflare", "google", "quad9", "adguard", "opendns", "nextdns")}
 
@@ -1064,8 +1266,8 @@ class QuicAvailabilityTests(unittest.TestCase):
     def test_quic_protocols_skipped_with_note_when_aioquic_missing(self) -> None:
         seen = {}
 
-        def fake_build(*args):
-            seen["protocols"] = args[-1]
+        def fake_build(*args, **kwargs):
+            seen["protocols"] = args[5]
             return []
 
         err = io.StringIO()

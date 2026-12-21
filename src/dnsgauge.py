@@ -260,6 +260,7 @@ class Recommendation:
     reasons: list[str]
     caveats: list[str]
     switch_target_os: str
+    keep_current: bool = False  # the current resolver is good enough; no switch steps
 
 
 def percentile(sorted_vals: list[float], p: float) -> float | None:
@@ -821,6 +822,9 @@ def build_resolvers(
     custom_doh: list[str],
     family_mode: str,
     protocols: Sequence[str] = PROTOCOLS,
+    custom_dot: Sequence[str] = (),
+    custom_doh3: Sequence[str] = (),
+    custom_doq: Sequence[str] = (),
 ) -> list[ResolverProfile]:
     resolvers: list[ResolverProfile] = []
     seen = set()
@@ -871,23 +875,33 @@ def build_resolvers(
                 )
             )
 
-    for idx, endpoint in enumerate(custom_doh):
-        if ("DoH", endpoint) not in seen:
-            seen.add(("DoH", endpoint))
-            resolvers.append(
-                ResolverProfile(
-                    resolver_id=f"custom-doh-{idx + 1}",
-                    provider="Custom",
-                    protocol="DoH",
-                    endpoint=endpoint,
-                    family="auto",
-                    source="custom",
+    for protocol, endpoints in (("DoH", custom_doh), ("DoT", custom_dot), ("DoH3", custom_doh3), ("DoQ", custom_doq)):
+        for idx, endpoint in enumerate(endpoints):
+            if (protocol, endpoint) not in seen:
+                seen.add((protocol, endpoint))
+                resolvers.append(
+                    ResolverProfile(
+                        resolver_id=f"custom-{protocol.lower()}-{idx + 1}",
+                        provider="Custom",
+                        protocol=protocol,
+                        endpoint=endpoint,
+                        family="auto",
+                        source="custom",
+                    )
                 )
-            )
     if family_mode in {"ipv4", "ipv6"}:
         # Encrypted transports pick their socket family from the profile, so "auto" has to be pinned.
         resolvers = [replace(profile, family=family_mode) if profile.family == "auto" else profile for profile in resolvers]
     return [profile for profile in resolvers if profile.protocol in protocols]
+
+
+PROVIDER_NAMES = sorted({profile.provider.lower() for profile in DEFAULT_RESOLVERS} | {"current", "custom"})
+
+
+def filter_providers(resolvers: list[ResolverProfile], names: Sequence[str] | None) -> list[ResolverProfile]:
+    if not names:
+        return resolvers
+    return [r for r in resolvers if r.provider.lower() in names or (r.is_current and "current" in names)]
 
 
 def measure_doh_bootstrap(profile: ResolverProfile, family_mode: str) -> tuple[float | None, tuple[str, ...]]:
@@ -1618,6 +1632,26 @@ def recommend_resolver(results: list[ResolverResult], target_os: str) -> Recomme
     ]
     if winner.overall.p95_ms is not None:
         reasons.append(f"p95 latency {winner.overall.p95_ms:.0f}ms")
+    current = next((r for r in results if r.profile.is_current), None)
+    if current is not None and (
+        current is winner
+        or (
+            current.overall.correctness_pct >= 99.0
+            and current.overall.p95_ms is not None
+            and winner.overall.p95_ms is not None
+            and current.overall.p95_ms - winner.overall.p95_ms <= 5.0
+            and winner.score - current.score <= 3.0
+        )
+    ):
+        reasons = [
+            f"keep your current resolver {current.profile.endpoint}: it is "
+            + ("the best score" if current is winner else f"within 3 points and 5 ms p95 of the best ({winner.profile.provider} {winner.profile.protocol})"),
+            f"score {current.score:.1f}",
+            f"correctness {current.overall.correctness_pct:.0f}%",
+        ]
+        if current.overall.p95_ms is not None:
+            reasons.append(f"p95 latency {current.overall.p95_ms:.0f}ms")
+        return Recommendation(current, confidence, reasons, current.caveats[:4], target_os, keep_current=True)
     caveats = winner.caveats[:]
     if winner.warm.n == 0:
         caveats.append("warm cache behavior was not measured")
@@ -1637,24 +1671,43 @@ def detect_target_os(override: str | None) -> str:
     return "linux"
 
 
-def manual_switch_steps(profile: ResolverProfile, target_os: str) -> list[str]:
+def macos_service_name(device: str) -> str:
+    """Map a device such as en0 to its networksetup service name; fall back to Wi-Fi."""
+    block = run_command(["networksetup", "-listallhardwareports"])
+    port = ""
+    for line in block.splitlines():
+        key, _, value = line.partition(":")
+        if key.strip() == "Hardware Port":
+            port = value.strip()
+        elif key.strip() == "Device" and device and value.strip() == device and port:
+            return port
+    return "Wi-Fi"
+
+
+def manual_switch_steps(profile: ResolverProfile, target_os: str, interface: str = "") -> list[str]:
+    """Print-only guidance: the commands are shown to the user, never run."""
     if profile.protocol == "UDP":
+        ip = profile.endpoint
         if target_os == "macos":
+            service = macos_service_name(interface)
             return [
-                f"Open System Settings > Wi-Fi > Details > DNS and add `{profile.endpoint}`.",
-                "Remove slower DNS servers or move the recommended one to the top.",
-                "Reconnect Wi-Fi or toggle the interface so cached settings refresh.",
+                f'Set DNS for the `{service}` service: `networksetup -setdnsservers "{service}" {ip}`',
+                f'To undo, restore the DHCP servers: `networksetup -setdnsservers "{service}" Empty`',
+                "Flush the cache: `sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder`",
             ]
         if target_os == "windows":
+            alias = interface or "Wi-Fi"
             return [
-                "Open Settings > Network & internet > your active adapter > DNS server assignment.",
-                f"Choose Manual, enable the address family you use, and set preferred DNS to `{profile.endpoint}`.",
-                "Save and flush the resolver cache with `ipconfig /flushdns` in an elevated terminal.",
+                f'In an elevated PowerShell: `Set-DnsClientServerAddress -InterfaceAlias "{alias}" -ServerAddresses {ip}`',
+                f'To undo: `Set-DnsClientServerAddress -InterfaceAlias "{alias}" -ResetServerAddresses`',
+                "Flush the cache with `ipconfig /flushdns`.",
             ]
+        iface = interface or "<interface>"
+        nm_family = "ipv6" if ":" in ip else "ipv4"
         return [
-            "Open your active connection settings in NetworkManager or your distro network UI.",
-            f"Set DNS server to `{profile.endpoint}` for the active connection.",
-            "Reconnect the interface or run `resolvectl flush-caches` if your system uses systemd-resolved.",
+            f"Set DNS now (systemd-resolved, lost on reconnect): `sudo resolvectl dns {iface} {ip}`",
+            f'Persist with NetworkManager (list names with `nmcli connection show`): `sudo nmcli connection modify "<connection>" {nm_family}.dns {ip} {nm_family}.ignore-auto-dns yes`',
+            "Flush the cache with `resolvectl flush-caches`.",
         ]
     if profile.protocol in {"DoT", "DoQ"}:
         host = urlparse(profile.endpoint).hostname
@@ -1695,7 +1748,11 @@ def render_current_setup(state: SystemState) -> str:
     )
 
 
-def results_table(results: list[ResolverResult]) -> str:
+def fmt_dnssec(value: bool | None) -> str:
+    return "—" if value is None else ("yes" if value else "no")
+
+
+def results_table(results: list[ResolverResult], verbose: bool = False) -> str:
     rows: list[list[str]] = []
     for index, result in enumerate(results, start=1):
         name = result.profile.provider + (" (current)" if result.profile.is_current else "")
@@ -1710,17 +1767,30 @@ def results_table(results: list[ResolverResult]) -> str:
                 result.profile.family,
                 fmt_pct(result.overall.correctness_pct),
                 fmt_pct(result.overall.transport_success_pct),
+                fmt_ms(result.overall.p50_ms),
                 fmt_ms(result.overall.p95_ms),
                 fmt_ms(result.cold.p95_ms),
                 fmt_ms(result.warm.p95_ms),
                 fmt_pct(result.overall.nx_rewrite_pct),
-                "; ".join(result.caveats[:1]) or "—",
             ]
+            + (
+                [
+                    fmt_ms(result.overall.jitter_ms),
+                    fmt_ms(result.stats.setup_ms),
+                    fmt_dnssec(result.stats.dnssec_validating),
+                    fmt_pct(result.overall.timeout_pct),
+                    fmt_pct(result.overall.filtered_pct),
+                    result.profile.policy,
+                ]
+                if verbose
+                else []
+            )
+            + ["; ".join(result.caveats[:1]) or "—"]
         )
-    return make_table(
-        ["Rank", "Score", "Resolver", "Proto", "Family", "Correct", "Reach", "p95", "Cold", "Warm", "NXrw", "Caveat"],
-        rows,
-    )
+    headers = ["Rank", "Score", "Resolver", "Proto", "Family", "Correct", "Reach", "p50", "p95", "Cold", "Warm", "NXrw"]
+    if verbose:
+        headers += ["Jitter", "Setup", "DNSSEC", "T/O", "Filt", "Policy"]
+    return make_table(headers + ["Caveat"], rows)
 
 
 def bench_rows(results: list[ResolverResult]) -> list[dict[str, Any]]:
@@ -1785,6 +1855,33 @@ def https_url_arg(value: str) -> str:
     return value
 
 
+def _host_port_arg(scheme: str, label: str) -> Any:
+    def convert(value: str) -> str:
+        raw = value if "://" in value else f"{scheme}://{value}"
+        parsed = urlparse(raw)
+        try:
+            port = parsed.port
+        except ValueError:
+            port = -1
+        if parsed.scheme != scheme or not parsed.hostname or port == -1 or parsed.path not in ("", "/") or parsed.query or "@" in parsed.netloc:
+            raise argparse.ArgumentTypeError(f"invalid {label} server {value!r}: expected HOST[:PORT] or {scheme}://HOST[:PORT]")
+        return f"{scheme}://{parsed.netloc}"
+
+    return convert
+
+
+dot_arg = _host_port_arg("tls", "DoT")
+doq_arg = _host_port_arg("quic", "DoQ")
+
+
+def providers_arg(value: str) -> list[str]:
+    chosen = [part.strip().lower() for part in value.split(",") if part.strip()]
+    unknown = [part for part in chosen if part not in PROVIDER_NAMES]
+    if not chosen or unknown:
+        raise argparse.ArgumentTypeError(f"invalid providers {value!r}: expected a comma list of {','.join(PROVIDER_NAMES)}")
+    return chosen
+
+
 def protocols_arg(value: str) -> list[str]:
     by_lower = {name.lower(): name for name in PROTOCOLS}
     chosen = [part.strip().lower() for part in value.split(",") if part.strip()]
@@ -1803,7 +1900,7 @@ def qtypes_arg(value: str) -> str:
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    commands = {"bench", "recommend", "inspect"}
+    commands = {"bench", "recommend", "inspect", "compare"}
     argv_list = list(argv if argv is not None else sys.argv[1:])
     if not argv_list or argv_list[0] not in commands:
         if argv_list and argv_list[0] in {"-h", "--help", "--version"}:
@@ -1822,6 +1919,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         subparser.add_argument("--edns-payload", type=edns_payload_arg, default=DEFAULT_EDNS_PAYLOAD, help="EDNS0 UDP payload size.")
         subparser.add_argument("--udp", type=ip_arg, action="append", default=[], help="Add a custom UDP resolver IP. Repeatable.")
         subparser.add_argument("--doh", type=https_url_arg, action="append", default=[], help="Add a custom DoH resolver URL. Repeatable.")
+        subparser.add_argument("--dot", type=dot_arg, action="append", default=[], help="Add a custom DoT server, HOST[:PORT] or tls://HOST[:PORT]. Repeatable.")
+        subparser.add_argument("--doh3", type=https_url_arg, action="append", default=[], help="Add a custom DoH3 URL (https://...). Repeatable; needs aioquic.")
+        subparser.add_argument("--doq", type=doq_arg, action="append", default=[], help="Add a custom DoQ server, HOST[:PORT] or quic://HOST[:PORT]. Repeatable; needs aioquic.")
+        subparser.add_argument("--providers", type=providers_arg, default=None, help=f"Only test these providers, comma-separated and case-insensitive: {','.join(PROVIDER_NAMES)}.")
         subparser.add_argument("--protocols", type=protocols_arg, default=list(PROTOCOLS), help="Comma-separated transports to test: udp,doh,dot,doh3,doq. DoH3 and DoQ need aioquic.")
         subparser.add_argument("--domains", type=positive_int, default=DEFAULT_DOMAINS_COUNT, help="Approximate number of positive domains to include.")
         subparser.add_argument("--seed", type=int, default=None, help="Random seed.")
@@ -1835,6 +1936,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         subparser.add_argument("--max-consecutive-failures", type=non_negative_int, default=DEFAULT_MAX_CONSECUTIVE_FAILURES, help="Stop querying a resolver after this many transport failures in a row; 0 disables.")
         subparser.add_argument("--no-dnssec-check", dest="dnssec_check", action="store_false", help="Skip the per-resolver DNSSEC validation probe (one query for dnssec-failed.org).")
         subparser.add_argument("--format", choices=["table", "json"], default="table", help="Output format.")
+        subparser.add_argument("--verbose", action="store_true", help="Table: also show jitter, setup ms, DNSSEC, timeouts, filtered and policy.")
+        subparser.add_argument("--output", metavar="PATH", default=None, help="Write the report to PATH instead of stdout.")
+        subparser.add_argument("--quiet", action="store_true", help="Suppress the progress line and informational notes; errors still print.")
         subparser.add_argument("--include-current", dest="include_current", action="store_true", default=True, help="Include current system resolver(s).")
         subparser.add_argument("--no-current", dest="include_current", action="store_false", help="Do not include current system resolver(s).")
 
@@ -1848,17 +1952,32 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     inspect = subparsers.add_parser("inspect", help="Inspect the current network and DNS setup.")
     inspect.add_argument("--format", choices=["table", "json"], default="table", help="Output format.")
 
+    compare = subparsers.add_parser("compare", help="Compare two JSON reports from bench or recommend.")
+    compare.add_argument("report_a", metavar="A.json")
+    compare.add_argument("report_b", metavar="B.json")
+    compare.add_argument("--format", choices=["table", "json"], default="table", help="Output format.")
+
     args = parser.parse_args(argv_list)
     if getattr(args, "workload", None) == "file" and not args.domains_file:
         parser.error("--workload file requires --domains-file")
     return args
 
 
+def emit_report(text: str, args: argparse.Namespace) -> int:
+    if not args.output:
+        print(text)
+        return 0
+    Path(args.output).write_text(text + "\n", encoding="utf-8")
+    if not args.quiet:
+        print(f"wrote {args.output}", file=sys.stderr)
+    return 0
+
+
 def run_bench_or_recommend(args: argparse.Namespace) -> int:
     system_state = discover_system_state()
     qtypes = parse_qtypes(args.qtypes)
     workload, workload_meta = build_workload(args.workload, args.domains_file, qtypes, args.domains, args.seed)
-    if workload_meta["selected_source"] == "browser":
+    if workload_meta["selected_source"] == "browser" and not args.quiet:
         print(
             f"Note: using {workload_meta['positive_domains']} hostnames from local browser history; "
             "each is sent to every tested resolver. Use --workload public to avoid this.",
@@ -1866,9 +1985,11 @@ def run_bench_or_recommend(args: argparse.Namespace) -> int:
         )
     protocols = args.protocols
     if not dns.quic.have_quic and any(name in protocols for name in QUIC_PROTOCOLS):
-        print("Note: skipping DoH3 and DoQ; install aioquic to test them: pip install 'dnsgauge[quic]'.", file=sys.stderr)
+        if not args.quiet:
+            print("Note: skipping DoH3 and DoQ; install aioquic to test them: pip install 'dnsgauge[quic]'.", file=sys.stderr)
         protocols = [name for name in protocols if name not in QUIC_PROTOCOLS]
-    resolvers = build_resolvers(system_state, args.include_current, args.udp, args.doh, args.family, protocols)
+    resolvers = build_resolvers(system_state, args.include_current, args.udp, args.doh, args.family, protocols, custom_dot=args.dot, custom_doh3=args.doh3, custom_doq=args.doq)
+    resolvers = filter_providers(resolvers, args.providers)
     resolvers = apply_bootstrap_measurements(resolvers, args.bootstrap_mode, args.family)
     if not resolvers:
         print("No resolvers available for the requested configuration.", file=sys.stderr)
@@ -1883,7 +2004,7 @@ def run_bench_or_recommend(args: argparse.Namespace) -> int:
         edns_payload=args.edns_payload,
         pace_ms=max(0, args.pace_ms),
         seed=args.seed,
-        show_progress=args.format == "table" and sys.stderr.isatty(),
+        show_progress=args.format == "table" and sys.stderr.isatty() and not args.quiet,
         family_mode=args.family,
         workers=args.workers,
         max_consecutive_failures=args.max_consecutive_failures,
@@ -1913,37 +2034,43 @@ def run_bench_or_recommend(args: argparse.Namespace) -> int:
                 "confidence": recommendation.confidence,
                 "reasons": recommendation.reasons,
                 "caveats": recommendation.caveats,
-                "switch_steps": manual_switch_steps(recommendation.winner.profile, recommendation.switch_target_os) if recommendation.winner else [],
+                "keep_current": recommendation.keep_current,
+                "switch_steps": manual_switch_steps(recommendation.winner.profile, recommendation.switch_target_os, system_state.active_interface)
+                if recommendation.winner and not recommendation.keep_current
+                else [],
             }
-        print(json.dumps(payload, indent=2))
-        return 0
+        return emit_report(json.dumps(payload, indent=2), args)
 
-    print(render_current_setup(system_state))
-    print("")
-    print(
+    lines: list[str] = []
+    out = lines.append
+    out(render_current_setup(system_state))
+    out("")
+    out(
         f"Workload source: {workload_meta['selected_source']} | positives={workload_meta['positive_domains']} "
         f"| nxdomain={workload_meta['nxdomain_cases']} | qtypes={','.join(label for label, _ in qtypes)}"
     )
-    print(f"Correctness baselines: {', '.join(baseline_ids) if baseline_ids else 'none'}")
-    print("")
-    print(results_table(results))
+    out(f"Correctness baselines: {', '.join(baseline_ids) if baseline_ids else 'none'}")
+    out("")
+    out(results_table(results, args.verbose))
 
     if args.command == "recommend":
         target_os = detect_target_os(getattr(args, "target_os", None))
         recommendation = recommend_resolver(results, target_os)
         if recommendation.winner:
-            print("")
-            print("Recommendation")
-            print(f"Winner: {recommendation.winner.profile.provider} {recommendation.winner.profile.protocol} ({recommendation.winner.profile.endpoint})")
-            print(f"Confidence: {recommendation.confidence}")
-            print(f"Why: {', '.join(recommendation.reasons)}")
+            out("")
+            out("Recommendation")
+            label = "Keep current" if recommendation.keep_current else "Winner"
+            out(f"{label}: {recommendation.winner.profile.provider} {recommendation.winner.profile.protocol} ({recommendation.winner.profile.endpoint})")
+            out(f"Confidence: {recommendation.confidence}")
+            out(f"Why: {', '.join(recommendation.reasons)}")
             if recommendation.caveats:
-                print(f"Caveats: {', '.join(recommendation.caveats)}")
-            print("")
-            print(f"Switch Guidance ({recommendation.switch_target_os})")
-            for index, step in enumerate(manual_switch_steps(recommendation.winner.profile, recommendation.switch_target_os), start=1):
-                print(f"{index}. {step}")
-    return 0
+                out(f"Caveats: {', '.join(recommendation.caveats)}")
+            if not recommendation.keep_current:
+                out("")
+                out(f"Switch Guidance ({recommendation.switch_target_os})")
+                for index, step in enumerate(manual_switch_steps(recommendation.winner.profile, recommendation.switch_target_os, system_state.active_interface), start=1):
+                    out(f"{index}. {step}")
+    return emit_report("\n".join(lines), args)
 
 
 def run_inspect(args: argparse.Namespace) -> int:
@@ -1955,11 +2082,90 @@ def run_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+class CompareError(Exception):
+    pass
+
+
+def load_report(path: str) -> dict[str, dict[str, Any]]:
+    """Read a bench/recommend JSON report and return its results keyed by resolver_id."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError) as exc:
+        raise CompareError(f"cannot read {path}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise CompareError(f"{path} is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict) or data.get("schema_version") != 1 or not isinstance(data.get("results"), list):
+        raise CompareError(f"{path} is not a dnsgauge schema_version 1 bench/recommend report")
+    try:
+        return {row["resolver"]["resolver_id"]: row for row in data["results"]}
+    except (KeyError, TypeError) as exc:
+        raise CompareError(f"{path} has a malformed results entry") from exc
+
+
+def compare_rows(a: dict[str, dict[str, Any]], b: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    def metric(row: dict[str, Any] | None, *keys: str) -> Any:
+        for key in keys:
+            row = row.get(key) if isinstance(row, dict) else None
+        return row
+
+    def delta(x: Any, y: Any) -> float | None:
+        return y - x if isinstance(x, (int, float)) and isinstance(y, (int, float)) else None
+
+    rows = []
+    for rid in [*a, *(k for k in b if k not in a)]:
+        ra, rb = a.get(rid), b.get(rid)
+        score_a, score_b = metric(ra, "score"), metric(rb, "score")
+        p95_a, p95_b = metric(ra, "overall", "p95_ms"), metric(rb, "overall", "p95_ms")
+        rows.append(
+            {
+                "resolver_id": rid,
+                "missing": "B" if rb is None else "A" if ra is None else None,
+                "score_a": score_a,
+                "score_b": score_b,
+                "score_delta": delta(score_a, score_b),
+                "p95_a": p95_a,
+                "p95_b": p95_b,
+                "p95_delta": delta(p95_a, p95_b),
+                "correctness_a": metric(ra, "overall", "correctness_pct"),
+                "correctness_b": metric(rb, "overall", "correctness_pct"),
+            }
+        )
+    return rows
+
+
+def run_compare(args: argparse.Namespace) -> int:
+    try:
+        rows = compare_rows(load_report(args.report_a), load_report(args.report_b))
+    except CompareError as exc:
+        print(f"dnsgauge: error: {exc}", file=sys.stderr)
+        return 2
+    if args.format == "json":
+        print(json.dumps({"schema_version": 1, "command": "compare", "version": VERSION, "results": rows}, indent=2))
+        return 0
+
+    def num(value: float | None, signed: bool = False) -> str:
+        return "—" if value is None else f"{value:+.1f}" if signed else f"{value:.1f}"
+
+    table = [
+        [
+            row["resolver_id"] + (f" (missing in {row['missing']})" if row["missing"] else ""),
+            num(row["score_a"]), num(row["score_b"]), num(row["score_delta"], True),
+            fmt_ms(row["p95_a"]), fmt_ms(row["p95_b"]), "—" if row["p95_delta"] is None else f"{row['p95_delta']:+.0f}",
+            f"{fmt_pct(row['correctness_a'])}/{fmt_pct(row['correctness_b'])}",
+        ]
+        for row in rows
+    ]
+    print(make_table(["Resolver", "Score A", "Score B", "Delta", "p95 A", "p95 B", "Delta", "Correct A/B"], table))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         if args.command == "inspect":
             return run_inspect(args)
+        if args.command == "compare":
+            return run_compare(args)
         return run_bench_or_recommend(args)
     except KeyboardInterrupt:
         sys.stderr.write("\nInterrupted.\n")
