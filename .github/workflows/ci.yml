@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Python
         uses: astral-sh/setup-uv@v10.4.2
@@ -59,7 +59,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # setup-uv, not setup-python: on macOS setup-python installs Python system-wide
       # with sudo under /Users/runner, which fails on the self-hosted Mac. uv installs
